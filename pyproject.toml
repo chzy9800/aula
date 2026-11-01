@@ -20,6 +20,8 @@ classifiers = [
 dependencies = [
   "fastapi>=0.110",
   "uvicorn[standard]>=0.27",
+  # diarize.SpeakerCache 顶层 import numpy，服务端硬依赖（CI e2e 只装核心依赖，2026-10-25 起全红的根因）
+  "numpy>=1.24",
 ]
 
 [project.optional-dependencies]
