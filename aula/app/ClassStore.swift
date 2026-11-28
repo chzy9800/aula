@@ -74,11 +74,17 @@ final class ClassStore: ObservableObject {
     @Published private(set) var healthAsr = ""
     @Published private(set) var lines: [Line] = []
     /// 草稿的"真值"：识别器/翻译给到哪就是哪（约 1 秒跳一次，一次蹦好几个词）。
-    @Published private(set) var draft: Line? { didSet { kickSmoother() } }
+    @Published private(set) var draft: Line? { didSet { retimeSmoother(); kickSmoother() } }
     /// 界面上显示的草稿：从当前显示的文字逐字追向 `draft`（约 0.4 秒追平），
     /// 让字幕像打字一样连续流出，而不是一秒一跳。主界面和悬浮字幕都看这个。
     @Published private(set) var displayDraft: Line?
     private var smoothTimer: Timer?
+    /// 逐字速度（字/秒）与小数进位：每来一批新字，就按"约 1 秒匀速打完"重新定速，
+    /// 正好接上识别器下一次更新——字是连续流出来的，而不是 0.4 秒打完再停 0.6 秒。
+    private var sourceSpeed = 14.0
+    private var targetSpeed = 8.0
+    private var sourceCarry = 0.0
+    private var targetCarry = 0.0
     /// 主界面是否跟随最新一句自动滚动（用户往上翻就暂停）。放这里而不是视图 @State，原因同下。
     @Published var followLatest = true
     @Published private(set) var statusText = "未开始"
@@ -530,6 +536,27 @@ final class ClassStore: ObservableObject {
         smoothTimer = timer
     }
 
+    /// 新字到了：按积压量重新定速，约 0.9 秒匀速打完（积压很多时最快 0.5 秒）
+    private func retimeSmoother() {
+        guard let truth = draft else { return }
+        var shownSource = displayDraft?.source ?? ""
+        var shownTarget = displayDraft?.target ?? ""
+        if !shownSource.isEmpty, !Self.sameSentence(shownSource, truth.source) {
+            shownSource = ""
+            shownTarget = ""
+        }
+        let sourceBacklog = Double(max(0, truth.source.count - min(shownSource.count, truth.source.count)))
+        let targetBacklog = Double(max(0, truth.target.count - min(shownTarget.count, truth.target.count)))
+        sourceSpeed = Self.speed(backlog: sourceBacklog, floor: 12)
+        targetSpeed = Self.speed(backlog: targetBacklog, floor: 6)
+    }
+
+    static func speed(backlog: Double, floor: Double) -> Double {
+        guard backlog > 0 else { return floor }
+        let seconds = backlog > 80 ? 0.5 : 0.9
+        return max(floor, backlog / seconds)
+    }
+
     private func smoothTick() {
         guard let truth = draft else { kickSmoother(); return }
         var shownSource = displayDraft?.source ?? ""
@@ -539,27 +566,33 @@ final class ClassStore: ObservableObject {
             shownSource = ""
             shownTarget = ""
         }
-        let source = Self.approach(shownSource, truth.source)
-        let target = Self.approach(shownTarget, truth.target)
-        if let current = displayDraft, source == current.source, target == current.target {
+        sourceCarry += sourceSpeed / 30.0
+        targetCarry += targetSpeed / 30.0
+        let sourceStep = Int(sourceCarry)
+        let targetStep = Int(targetCarry)
+        sourceCarry -= Double(sourceStep)
+        targetCarry -= Double(targetStep)
+        let source = Self.approach(shownSource, truth.source, step: sourceStep)
+        let target = Self.approach(shownTarget, truth.target, step: targetStep)
+        if source == truth.source { sourceCarry = 0 }
+        if target == truth.target { targetCarry = 0 }
+        if let current = displayDraft, source == current.source, target == current.target,
+           source == truth.source, target == truth.target {
             smoothTimer?.invalidate()       // 已追平，停表；draft 再变会重新启动
             smoothTimer = nil
             return
         }
-        displayDraft = Line(id: draftKey, source: source, target: target,
-                            refined: false, latencyMs: 0, at: truth.at, streaming: true)
+        if displayDraft?.source != source || displayDraft?.target != target || displayDraft == nil {
+            displayDraft = Line(id: draftKey, source: source, target: target,
+                                refined: false, latencyMs: 0, at: truth.at, streaming: true)
+        }
     }
 
-    /// 从当前显示的文字向目标走一步。
-    /// 目标改了前面的字（重翻换了说法、识别器改词）时**就地替换**到当前显示长度，
-    /// 不缩回去重打——缩回重打看着像整句闪了一下（实测「孩子们」→「伙计们」时译文缩成「好的，」再打一遍）。
-    /// 然后补剩余部分的 1/12（至少 1 个字）：越落后走得越快，约 0.4 秒追平。
-    static func approach(_ shown: String, _ target: String) -> String {
+    /// 从当前显示的文字向目标走 `step` 个字。
+    /// 目标改了前面的字（识别器改词）时**就地替换**到当前显示长度，不缩回去重打。
+    static func approach(_ shown: String, _ target: String, step: Int) -> String {
         let keep = min(shown.count, target.count)
-        let remaining = target.count - keep
-        guard remaining > 0 else { return String(target.prefix(keep)) }
-        let step = max(1, Int((Double(remaining) / 12.0).rounded(.up)))
-        return String(target.prefix(keep + step))
+        return String(target.prefix(keep + max(0, step)))
     }
 
     /// 两条草稿是不是同一句：前 12 个字符一致
