@@ -21,6 +21,14 @@ final class AppleTranslator: ObservableObject {
     @Published fileprivate var configuration: TranslationSession.Configuration?
 
     private var session: TranslationSession?
+    /// macOS 26+：直接建的会话（不用 SwiftUI hook）。定稿句走高质量，草稿走低延迟。
+    /// 实测 es→zh：lowLatency 每句 ~0.1s，highFidelity ~0.3s；首句各有 ~1s 预热。
+    private var finalSession: TranslationSession?
+    private var draftSession: TranslationSession?
+    /// 同一会话串行调用，避免并发 translate 互相打架
+    private var finalChain: Task<Void, Never>?
+    private var draftBusy = false
+    private var draftQueued: (text: String, completion: (String?) -> Void)?
     private var bridgeWindow: NSWindow?
     private var pending: [(text: String, completion: (String?) -> Void)] = []
     private var sourceLang = "es"
@@ -49,6 +57,24 @@ final class AppleTranslator: ObservableObject {
     func activate(source: String, target: String) {
         sourceLang = source
         targetLang = target
+        if #available(macOS 26.0, *) {
+            let from = Locale.Language(identifier: source)
+            let to = Locale.Language(identifier: target)
+            let high = TranslationSession(installedSource: from, target: to, preferredStrategy: .highFidelity)
+            let low = TranslationSession(installedSource: from, target: to, preferredStrategy: .lowLatency)
+            finalSession = high
+            draftSession = low
+            AppLog.write("apple-translate: 直接会话已建立（macOS 26）")
+            // 预热：第一句不用再等 ~1s
+            Task {
+                for item in [high, low] {
+                    do { _ = try await item.translate("Hola.") } catch {
+                        AppLog.write("apple-translate: 预热失败 \(error.localizedDescription)")
+                    }
+                }
+            }
+            return
+        }
         // 不再自建窗口：实测 .borderless + 高透明度 + 1×1 的窗口不会触发
         // .translationTask（探针 20 秒超时）。必须挂在真正可见的窗口上——
         // 由主界面的 TranslationHook 负责（见 ClassView）。
@@ -78,6 +104,11 @@ final class AppleTranslator: ObservableObject {
     func deactivate() {
         bridgeWindow?.orderOut(nil)
         session = nil
+        finalSession = nil
+        draftSession = nil
+        finalChain = nil
+        draftQueued = nil
+        draftBusy = false
         pending.removeAll()
     }
 
@@ -85,6 +116,14 @@ final class AppleTranslator: ObservableObject {
     func translate(_ text: String, completion: @escaping (String?) -> Void) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { completion(nil); return }
+        if let direct = finalSession {
+            let previous = finalChain
+            finalChain = Task { [weak self] in
+                await previous?.value
+                await self?.perform(trimmed, session: direct, completion: completion)
+            }
+            return
+        }
         guard let session else {
             pending.append((trimmed, completion))
             // 会话还没到：重新触发一次
@@ -94,6 +133,54 @@ final class AppleTranslator: ObservableObject {
             return
         }
         run(trimmed, session: session, completion: completion)
+    }
+
+    /// 草稿翻译：只保留最新一条，忙时后来的覆盖排队的，旧的直接丢。
+    /// 没有直接会话（老系统）就不翻草稿。
+    var supportsDraft: Bool { draftSession != nil }
+
+    func translateDraft(_ text: String, completion: @escaping (String?) -> Void) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let draftSession else { completion(nil); return }
+        if draftBusy {
+            draftQueued = (trimmed, completion)
+            return
+        }
+        draftBusy = true
+        Task { [weak self] in
+            let translated = try? await draftSession.translate(trimmed).targetText
+            await MainActor.run {
+                guard let self else { return }
+                completion(translated)
+                self.draftBusy = false
+                if let next = self.draftQueued {
+                    self.draftQueued = nil
+                    self.translateDraft(next.text, completion: next.completion)
+                }
+            }
+        }
+    }
+
+    private func perform(_ text: String, session: TranslationSession, completion: @escaping (String?) -> Void) async {
+        let started = Date()
+        do {
+            let translated = try await session.translate(text).targetText
+            let elapsed = Date().timeIntervalSince(started)
+            await MainActor.run {
+                self.lastLatency = elapsed
+                self.successCount += 1
+                AppLog.write(String(format: "apple-translate: %.2fs「%@」→「%@」",
+                                    elapsed, String(text.prefix(24)), String(translated.prefix(24))))
+                completion(translated.isEmpty ? nil : translated)
+            }
+        } catch {
+            await MainActor.run {
+                self.failureCount += 1
+                self.lastError = error.localizedDescription
+                AppLog.write("apple-translate: 失败 \(error.localizedDescription)")
+                completion(nil)
+            }
+        }
     }
 
     private func run(_ text: String, session: TranslationSession, completion: @escaping (String?) -> Void) {

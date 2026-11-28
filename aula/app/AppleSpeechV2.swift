@@ -14,9 +14,14 @@ import AVFoundation
 ///  2. 投喂完不能立刻 `finalizeAndFinishThroughEndOfInput`，框架还在处理缓冲，
 ///     要给它一点时间，否则尾部内容丢失。
 ///
-/// 识别质量说明：实测同一段 TTS 音频，它不如 whisper beam=5 准确
-/// （"producida por generadores" 被听成 "con sin apoyo, yduras"）。
-/// 换来的是首字 0.1s 的延迟。所以做成可选引擎，不替换 whisper。
+///  3. （2026-11 实测）`reportingOptions` 只给 `.volatileResults` 时，草稿要攒 ~11 秒音频才出第一条——
+///     根本不是"边说边出"。必须加 `.fastResults`：首字 ~1s，之后每秒更新。
+///  4. 用之前要 `AssetInventory.reserve(locale:)` 并确认模型已装好；模型没装时会静默退化。
+///  5. 它不需要 SFSpeechRecognizer 的语音识别授权（未授权的命令行进程实测可用），
+///     所以不再拿授权状态挡路——之前就卡在这里过。
+///
+/// 准确率：对真人/清晰讲课音频很好（实测整段西语一字不差）；对老的 Eddy 合成音差，
+/// 那是测试样本的问题，不是引擎问题。
 @available(macOS 26.0, *)
 final class AppleSpeechV2 {
 
@@ -38,6 +43,30 @@ final class AppleSpeechV2 {
     var onPartial: ((String) -> Void)?
     var onFinal: ((String) -> Void)?
     var onError: ((String) -> Void)?
+    /// 课程术语（可选）：喂给识别器做上下文，专业词更容易认对
+    var contextualStrings: [String]?
+
+    /// 预约语言 + 确认模型已装（没装就下载，Apple 官方语音模型，和 AirTranslate 首次用时一样）
+    static func prepareAssets(locale: Locale, transcriber: SpeechTranscriber) async {
+        do {
+            let reserved = try await AssetInventory.reserve(locale: locale)
+            AppLog.write("speech-v2: 预约语言 \(locale.identifier) → \(reserved)")
+        } catch {
+            AppLog.write("speech-v2: 预约语言失败 \(error.localizedDescription)")
+        }
+        let before = await AssetInventory.status(forModules: [transcriber])
+        AppLog.write("speech-v2: 模型状态 \(before)")
+        guard before != .installed else { return }
+        do {
+            if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+                AppLog.write("speech-v2: 正在下载语音模型…")
+                try await request.downloadAndInstall()
+            }
+            AppLog.write("speech-v2: 模型状态 \(await AssetInventory.status(forModules: [transcriber]))")
+        } catch {
+            AppLog.write("speech-v2: 模型下载失败 \(error.localizedDescription)")
+        }
+    }
 
     static func authorizationStatus() -> SFSpeechRecognizerAuthorizationStatus {
         SFSpeechRecognizer.authorizationStatus()
@@ -52,14 +81,7 @@ final class AppleSpeechV2 {
     // MARK: - 生命周期
 
     func start(locale: String) -> String? {
-        guard #available(macOS 26.0, *) else { return "需要 macOS 26 或更新系统" }
-        if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
-            _ = AppleSpeech.requestAuthorization()
-        }
-        guard SFSpeechRecognizer.authorizationStatus() == .authorized else {
-            let raw = SFSpeechRecognizer.authorizationStatus().rawValue
-            return "语音识别未授权（状态 \(raw)）：设置 → 权限 → 请求授权"
-        }
+        AppLog.write("speech-v2: 授权状态 \(SFSpeechRecognizer.authorizationStatus().rawValue)（新引擎不依赖它）")
 
         lastPartial = ""
         let identifier = locale.replacingOccurrences(of: "-", with: "_")
@@ -68,8 +90,8 @@ final class AppleSpeechV2 {
         let transcriber = SpeechTranscriber(
             locale: language,
             transcriptionOptions: [],
-            reportingOptions: [.volatileResults],
-            attributeOptions: []
+            reportingOptions: [.volatileResults, .fastResults],
+            attributeOptions: [.audioTimeRange]
         )
         self.transcriber = transcriber
 
@@ -85,6 +107,7 @@ final class AppleSpeechV2 {
                     guard !text.isEmpty else { continue }
                     await MainActor.run {
                         if result.isFinal {
+                            AppLog.write("speech-v2: 定稿「\(String(text.prefix(40)))」")
                             self?.lastPartial = ""
                             self?.onFinal?(text)
                         } else if text != self?.lastPartial {
@@ -103,10 +126,17 @@ final class AppleSpeechV2 {
         // 异步启动：targetFormat 要 await 拿，start(inputSequence:) 也是 async
         Task { [weak self] in
             guard let self, let analyzer = self.analyzer else { return }
+            await Self.prepareAssets(locale: language, transcriber: transcriber)
+            if let contextual = self.contextualStrings, !contextual.isEmpty {
+                let context = AnalysisContext()
+                context.contextualStrings[.general] = contextual
+                try? await analyzer.setContext(context)
+            }
             let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber])
                 ?? AVAudioFormat(commonFormat: .pcmFormatFloat32,
                                  sampleRate: 16000, channels: 1, interleaved: true)!
             await MainActor.run { self.targetFormat = format }
+            AppLog.write("speech-v2: 输入格式 \(format)")
 
             let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .unbounded)
             await MainActor.run { self.continuation = continuation }
@@ -120,34 +150,32 @@ final class AppleSpeechV2 {
     }
 
     /// 喂 16kHz 单声道 Int16 PCM。
+    /// 识别器要的格式实测就是 16k/1ch/Int16，格式一致时直接投，不再 Int16→Float→Int16 来回转。
     func feed(int16 samples: [Int16]) {
         guard !samples.isEmpty,
               let target = targetFormat,
               let continuation else { return }
 
-        let source = AVAudioFormat(commonFormat: .pcmFormatFloat32,
+        let source = AVAudioFormat(commonFormat: .pcmFormatInt16,
                                    sampleRate: 16000, channels: 1, interleaved: true)!
-        if converter == nil || sourceFormat != source {
-            converter = AVAudioConverter(from: source, to: target)
-            sourceFormat = source
-        }
         guard let buffer = AVAudioPCMBuffer(pcmFormat: source,
                                             frameCapacity: AVAudioFrameCount(samples.count)),
-              let channel = buffer.floatChannelData?[0] else { return }
+              let channel = buffer.int16ChannelData?[0] else { return }
         buffer.frameLength = AVAudioFrameCount(samples.count)
-        let scale: Float = 1.0 / 32768.0
-        for index in 0..<samples.count {
-            channel[index] = Float(samples[index]) * scale
-        }
+        samples.withUnsafeBufferPointer { channel.update(from: $0.baseAddress!, count: samples.count) }
 
-        // 格式一致就直接投，不一致先转（实测两者的 commonFormat/interleaved 常常不同）
         if source == target {
             continuation.yield(AnalyzerInput(buffer: buffer))
             return
         }
+        if converter == nil || sourceFormat != source {
+            converter = AVAudioConverter(from: source, to: target)
+            sourceFormat = source
+        }
+        let ratio = target.sampleRate / source.sampleRate
         guard let converter,
               let out = AVAudioPCMBuffer(pcmFormat: target,
-                                         frameCapacity: AVAudioFrameCount(samples.count) + 512) else { return }
+                                         frameCapacity: AVAudioFrameCount(Double(samples.count) * ratio) + 512) else { return }
         var error: NSError?
         var supplied = false
         converter.convert(to: out, error: &error) { _, status in

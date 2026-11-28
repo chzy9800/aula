@@ -114,6 +114,10 @@ final class ClassStore: ObservableObject {
     private var appleTranslator: AppleTranslator { AppleTranslator.shared }
     private var appleSessionId: String?
     private var appleSeq = 0
+    /// V2 草稿按句切分：一句说完就定稿翻译，不等停顿
+    private var sentenceStreamer = SentenceStreamer()
+    /// 草稿译文节流：最多每 0.5s 翻一次正在说的那半句
+    private var lastDraftTranslateAt = Date.distantPast
     /// 段落静音阈值可调，所以 VAD 要能按当前设置重建
     private var vad: VadSegmenter
     private let engine = AVAudioEngine()
@@ -355,6 +359,7 @@ final class ClassStore: ObservableObject {
                               refined: false, latencyMs: 0, at: Date(), streaming: true)
         }
         appleSpeech.onFinal = { [weak self] text in
+            self?.draft = nil
             self?.commitAppleLine(text)
         }
         appleSpeech.onError = { [weak self] message in
@@ -384,6 +389,7 @@ final class ClassStore: ObservableObject {
                               refined: false, latencyMs: 0, at: Date(), streaming: true)
         }
         let final: (String) -> Void = { [weak self] text in
+            self?.draft = nil
             self?.commitAppleLine(text)
         }
         let failure: (String) -> Void = { [weak self] message in
@@ -394,9 +400,39 @@ final class ClassStore: ObservableObject {
         appleSpeech.onFinal = final
         appleSpeech.onError = failure
         if #available(macOS 26.0, *) {
-            appleSpeechV2.onPartial = partial
-            appleSpeechV2.onFinal = final
+            sentenceStreamer.reset()
+            appleSpeechV2.onPartial = { [weak self] text in
+                guard let self else { return }
+                let result = self.sentenceStreamer.update(volatile: text)
+                for sentence in result.sentences { self.commitAppleLine(sentence) }
+                self.showDraft(result.tail)
+            }
+            appleSpeechV2.onFinal = { [weak self] text in
+                guard let self else { return }
+                for sentence in self.sentenceStreamer.finish(final: text) { self.commitAppleLine(sentence) }
+                self.draft = nil
+            }
             appleSpeechV2.onError = failure
+        }
+    }
+
+    /// 正在说的半句：上屏原文，并（节流）补一个低延迟草稿译文
+    private func showDraft(_ tail: String) {
+        guard !tail.isEmpty else { draft = nil; return }
+        // 新译文回来前先留着上一条草稿译文，避免字幕闪空
+        let previous = draft?.target ?? ""
+        draft = Line(id: draftKey, source: tail, target: previous,
+                     refined: false, latencyMs: 0, at: Date(), streaming: true)
+        guard settings.translationEngine == .apple, #available(macOS 15.0, *),
+              appleTranslator.supportsDraft,
+              Date().timeIntervalSince(lastDraftTranslateAt) > 0.5 else { return }
+        lastDraftTranslateAt = Date()
+        appleTranslator.translateDraft(tail) { [weak self] translated in
+            guard let self, let translated, var current = self.draft else { return }
+            // 草稿已经换成下一句了（开头对不上），这个译文作废
+            guard current.source.hasPrefix(String(tail.prefix(12))) else { return }
+            current.target = translated
+            self.draft = current
         }
     }
 
@@ -405,7 +441,6 @@ final class ClassStore: ObservableObject {
         guard !text.isEmpty else { return }
         appleSeq += 1
         let seq = appleSeq
-        draft = nil
         lines.append(Line(id: seq, source: text, target: "",
                           refined: false, latencyMs: 0, at: Date(), streaming: true))
         let sid = appleSessionId

@@ -539,6 +539,83 @@ func runAppleSpeechProbe(_ wavPath: String) -> Int32 {
     return 0
 }
 
+/// 实时链路自检：wav 按真实语速（每 100ms 一块）喂给 SpeechAnalyzer，
+/// 草稿按句切分 → Apple 翻译，打印每句原文/译文相对音频开始的时间。
+/// 这条命令测的就是「老师说完一句，多久能看到译文」。
+@available(macOS 26.0, *)
+final class AppleLiveProbe {
+    static let shared = AppleLiveProbe()
+    private let speech = AppleSpeechV2()
+    private var streamer = SentenceStreamer()
+    private let translator = AppleTranslator.shared
+    private var started = Date()
+    private var commits = 0
+    private var translated = 0
+    private var feedDone = false
+
+    private func stamp() -> String { String(format: "%6.2fs", Date().timeIntervalSince(started)) }
+
+    func run(_ path: String) {
+        setbuf(stdout, nil)
+        guard let file = try? AVAudioFile(forReading: URL(fileURLWithPath: path),
+                                          commonFormat: .pcmFormatInt16, interleaved: true),
+              file.processingFormat.sampleRate == 16000, file.processingFormat.channelCount == 1 else {
+            print("需要 16k 单声道 wav: \(path)")
+            exit(1)
+        }
+        translator.activate(source: "es", target: "zh-Hans")
+        speech.onPartial = { [weak self] text in
+            guard let self else { return }
+            let result = self.streamer.update(volatile: text)
+            result.sentences.forEach(self.commit)
+        }
+        speech.onFinal = { [weak self] text in
+            guard let self else { return }
+            self.streamer.finish(final: text).forEach(self.commit)
+        }
+        speech.onError = { message in print("ERROR \(message)") }
+        if let failure = speech.start(locale: "es-ES") { print("启动失败 \(failure)"); exit(1) }
+
+        // 等识别器拿到格式再开始喂
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            self.started = Date()
+            let chunk = AVAudioFrameCount(1600)
+            Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { timer in
+                let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: chunk)!
+                var samples: [Int16] = []
+                if (try? file.read(into: buffer, frameCount: chunk)) != nil, buffer.frameLength > 0 {
+                    samples = Array(UnsafeBufferPointer(start: buffer.int16ChannelData![0], count: Int(buffer.frameLength)))
+                } else {
+                    samples = [Int16](repeating: 0, count: Int(chunk))   // 末尾补 2 秒静音
+                    if !self.feedDone {
+                        self.feedDone = true
+                        print("\(self.stamp()) —— 音频放完 ——")
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+                            timer.invalidate()
+                            self.speech.stop()
+                            print("共 \(self.commits) 句，译出 \(self.translated) 句")
+                            print(self.commits > 0 && self.translated == self.commits ? "PROBE OK" : "PROBE FAIL")
+                            exit(self.commits > 0 && self.translated == self.commits ? 0 : 1)
+                        }
+                    }
+                }
+                self.speech.feed(int16: samples)
+            }
+        }
+    }
+
+    private func commit(_ sentence: String) {
+        commits += 1
+        let index = commits
+        print("\(stamp()) 原文#\(index) \(sentence)")
+        translator.translate(sentence) { [weak self] result in
+            guard let self else { return }
+            if result != nil { self.translated += 1 }
+            print("\(self.stamp()) 译文#\(index) \(result ?? "（失败）")")
+        }
+    }
+}
+
 /// 全局快捷键自检：注册 → 报告 → 注销。
 /// 真正的按键无法自动按，但「能不能注册」是这条链路唯一的失败点
 /// （键位被别的应用占用时会返回 OSStatus），验证它就有意义。
@@ -714,6 +791,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if launchArgs.contains("--probe-apple-assets") {
             exit(runAppleAssetsProbe())
+        }
+        if let index = launchArgs.firstIndex(of: "--probe-apple-live") {
+            let path = launchArgs.count > index + 1 ? launchArgs[index + 1] : ""
+            if #available(macOS 26.0, *) {
+                AppleLiveProbe.shared.run(path)
+                return
+            }
+            exit(1)
         }
         if let index = launchArgs.firstIndex(of: "--probe-apple-speech") {
             let path = launchArgs.count > index + 1 ? launchArgs[index + 1] : "/tmp/aula-probe/s1.wav"
