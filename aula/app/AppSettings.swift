@@ -185,6 +185,8 @@ final class AppSettings: ObservableObject {
     @Published var candidateLanguages: [String] { didSet { persist() } }
     /// 关掉自动识别时固定用的语言
     @Published var fixedLanguage: String { didSet { persist() } }
+    /// 自动识别认出语言后，只留这一种识别器（省电、不乱跳）；听着像换了语言会自己重新识别
+    @Published var lockDetectedLanguage: Bool { didSet { persist() } }
 
     /// 这次听课要同时听哪几种语言
     var listeningLanguages: [SpokenLanguage] {
@@ -238,6 +240,7 @@ final class AppSettings: ObservableObject {
         autoDetectLanguage = defaults.object(forKey: Self.prefix + "autoDetect") as? Bool ?? true
         candidateLanguages = defaults.stringArray(forKey: Self.prefix + "candidates") ?? ["es-ES", "en-US"]
         fixedLanguage = defaults.string(forKey: Self.prefix + "fixedLanguage") ?? "es-ES"
+        lockDetectedLanguage = defaults.object(forKey: Self.prefix + "lockDetected") as? Bool ?? true
         toneStyle = ToneStyle(rawValue: defaults.string(forKey: Self.prefix + "tone") ?? "") ?? .casual
         outputMode = OutputMode(rawValue: defaults.string(forKey: Self.prefix + "outputMode") ?? "") ?? .bilingual
         translationPriority = TranslationPriority(rawValue: defaults.string(forKey: Self.prefix + "transPriority") ?? "") ?? .speed
@@ -275,6 +278,7 @@ final class AppSettings: ObservableObject {
         defaults.set(autoDetectLanguage, forKey: Self.prefix + "autoDetect")
         defaults.set(candidateLanguages, forKey: Self.prefix + "candidates")
         defaults.set(fixedLanguage, forKey: Self.prefix + "fixedLanguage")
+        defaults.set(lockDetectedLanguage, forKey: Self.prefix + "lockDetected")
         defaults.set(toneStyle.rawValue, forKey: Self.prefix + "tone")
         defaults.set(outputMode.rawValue, forKey: Self.prefix + "outputMode")
         defaults.set(translationPriority.rawValue, forKey: Self.prefix + "transPriority")

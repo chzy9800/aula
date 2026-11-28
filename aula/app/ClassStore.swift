@@ -99,6 +99,8 @@ final class ClassStore: ObservableObject {
     @Published private(set) var spokenLanguage: SpokenLanguage = .spanish
     /// 这次听课是不是在自动识别语言
     @Published private(set) var autoDetecting = false
+    /// 自动识别已经认准语言、只留一种识别器在听
+    @Published private(set) var languageLocked = false
 
     /// 工具条上的语言对：Apple 引擎显示当前语言（自动识别时前面加「自动」）
     var languageLabel: String {
@@ -107,7 +109,8 @@ final class ClassStore: ObservableObject {
             ? spokenLanguage
             : settings.listeningLanguages.first ?? .spanish
         let pair = source.isTarget ? "中文（不翻译）" : "\(source.name) → 中文"
-        return settings.autoDetectLanguage ? "自动 · " + pair : pair
+        guard settings.autoDetectLanguage else { return pair }
+        return (languageLocked && phase == .listening ? "已认准 · " : "自动 · ") + pair
     }
 
     /// 界面上显示的识别引擎名：Apple 引擎不走 whisper，别显示服务端的 whisper 型号
@@ -399,9 +402,17 @@ final class ClassStore: ObservableObject {
             }
             spokenLanguage = languages[0]
             autoDetecting = languages.count > 1
+            languageLocked = false
+            appleSpeechV2.lockWhenConfident = autoDetecting && settings.lockDetectedLanguage
             appleSpeechV2.onLanguageChange = { [weak self] language, pending in
                 self?.languageChanged(to: language, pending: pending)
             }
+            appleSpeechV2.onLocked = { [weak self] language in
+                AppLog.write("language: 认准了是\(language.name)，只听这一种")
+                self?.languageLocked = true
+                UserDefaults.standard.set(language.id, forKey: "aula.lastSpokenLanguage")
+            }
+            appleSpeechV2.onUnlocked = { [weak self] in self?.languageLocked = false }
             if let failure = appleSpeechV2.start(languages: languages) {
                 setPhase(.failed, failure)
                 return
@@ -641,6 +652,13 @@ final class ClassStore: ObservableObject {
     }
 
     /// 自动识别判出换了语言：清掉旧语言的半句，翻译改用新语言
+    /// 老师换语言了但没自动跟上：重新同时听所有候选语言
+    func relistenLanguage() {
+        guard #available(macOS 26.0, *), languageLocked else { return }
+        appleSpeechV2.relisten()
+        languageLocked = false
+    }
+
     private func languageChanged(to language: SpokenLanguage, pending: String) {
         AppLog.write("language: 现在是\(language.name)")
         spokenLanguage = language

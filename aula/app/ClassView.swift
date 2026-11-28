@@ -521,6 +521,12 @@ struct ClassToolbarView: View {
                             .disabled(!canToggleCandidate(language))
                     }
                 }
+                Divider()
+                Toggle("认出语言后只听这一种（省电）", isOn: $settings.lockDetectedLanguage)
+                if store.phase == .listening, store.autoDetecting {
+                    Button(store.languageLocked ? "重新识别语言" : "正在识别语言…") { store.relistenLanguage() }
+                        .disabled(!store.languageLocked)
+                }
             } else {
                 Picker("语言", selection: $settings.fixedLanguage) {
                     ForEach(SpokenLanguage.all) { language in
@@ -531,7 +537,7 @@ struct ClassToolbarView: View {
             }
             if store.phase == .listening {
                 Divider()
-                Text("改动在下次开始听课时生效")
+                Text("语言设置的改动在下次开始听课时生效")
             }
         } label: {
             HStack(spacing: 5) {
@@ -545,7 +551,9 @@ struct ClassToolbarView: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .help(settings.autoDetectLanguage
-              ? "自动识别：同时听 \(settings.listeningLanguages.map(\.name).joined(separator: "、"))，按讲话自动切换"
+              ? (store.languageLocked
+                 ? "已认准是\(store.spokenLanguage.name)，只听这一种；听着像换了语言会自己重新识别"
+                 : "自动识别：同时听 \(settings.listeningLanguages.map(\.name).joined(separator: "、"))，按讲话自动切换")
               : "固定识别 \(settings.listeningLanguages.first?.name ?? "")")
     }
 

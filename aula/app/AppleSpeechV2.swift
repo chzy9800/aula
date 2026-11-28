@@ -44,10 +44,19 @@ final class AppleSpeechV2 {
     /// 每种语言识别器最近的文字（已定稿尾巴 + 当前草稿），用来判断"这是不是我这种语言"
     private var history: [String] = []
     private var segment: [String] = []
+    /// 没上屏的识别器最近说完的句子（10 秒内）：切换到它时补上，不然切换前那一句会丢
+    private var unshown: [[(at: Date, text: String)]] = []
     private var lastJudgeAt = Date.distantPast
     private var pendingSwitch: (index: Int, votes: Int)?
     /// 语言切换了：新语言 + 新识别器手上已有的草稿（其中前半段可能已经由旧识别器上过屏）
     var onLanguageChange: ((SpokenLanguage, String) -> Void)?
+    /// 认出语言后只留这一种识别器、其它关掉（省电、不会再误切）。要再判断就调 `relisten()`
+    var lockWhenConfident = false
+    private(set) var locked = false
+    private var confidentVotes = 0
+    var onLocked: ((SpokenLanguage) -> Void)?
+    /// 锁定后发现讲的换了语言，自己解锁了
+    var onUnlocked: (() -> Void)?
     private var targetFormat: AVAudioFormat?
     private var converter: AVAudioConverter?
     private var sourceFormat: AVAudioFormat?
@@ -108,34 +117,18 @@ final class AppleSpeechV2 {
         active = 0
         history = Array(repeating: "", count: languages.count)
         segment = Array(repeating: "", count: languages.count)
+        unshown = Array(repeating: [], count: languages.count)
         pendingSwitch = nil
+        locked = false
+        confidentVotes = 0
 
-        let transcribers = languages.map { language in
-            SpeechTranscriber(
-                locale: Locale(identifier: language.id.replacingOccurrences(of: "-", with: "_")),
-                transcriptionOptions: [],
-                reportingOptions: [.volatileResults, .fastResults],
-                attributeOptions: [.audioTimeRange]
-            )
-        }
+        let transcribers = languages.map(Self.makeTranscriber)
         self.transcribers = transcribers
         let analyzer = SpeechAnalyzer(modules: transcribers)
         self.analyzer = analyzer
 
         // 每种语言一个结果消费者
-        consumers = transcribers.enumerated().map { index, transcriber in
-            Task { [weak self] in
-                do {
-                    for try await result in transcriber.results {
-                        let text = String(result.text.characters)
-                        guard !text.isEmpty else { continue }
-                        await MainActor.run { self?.receive(index: index, text: text, isFinal: result.isFinal) }
-                    }
-                } catch {
-                    await MainActor.run { self?.onError?("识别流中断：\(error.localizedDescription)") }
-                }
-            }
-        }
+        consumers = transcribers.enumerated().map { index, transcriber in consume(index: index, transcriber) }
 
         // 异步启动：targetFormat 要 await 拿，start(inputSequence:) 也是 async
         Task { [weak self] in
@@ -167,15 +160,91 @@ final class AppleSpeechV2 {
         return nil
     }
 
+    private static func makeTranscriber(_ language: SpokenLanguage) -> SpeechTranscriber {
+        SpeechTranscriber(
+            locale: Locale(identifier: language.id.replacingOccurrences(of: "-", with: "_")),
+            transcriptionOptions: [],
+            reportingOptions: [.volatileResults, .fastResults],
+            attributeOptions: [.audioTimeRange]
+        )
+    }
+
+    private func consume(index: Int, _ transcriber: SpeechTranscriber) -> Task<Void, Never> {
+        Task { [weak self] in
+            do {
+                for try await result in transcriber.results {
+                    let text = String(result.text.characters)
+                    guard !text.isEmpty else { continue }
+                    await MainActor.run { self?.receive(index: index, text: text, isFinal: result.isFinal) }
+                }
+            } catch is CancellationError {
+            } catch {
+                await MainActor.run {
+                    guard let self, !self.locked || index == self.active else { return }
+                    self.onError?("识别流中断：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    // MARK: - 锁定 / 重新识别
+
+    /// 只留当前语言的识别器：其它的从分析器里摘掉，不再耗电
+    private func lock() {
+        guard let analyzer, !locked, languages.count > 1 else { return }
+        locked = true
+        pendingSwitch = nil
+        voicedWithoutText = 0
+        let keep = transcribers[active]
+        for index in consumers.indices where index != active { consumers[index].cancel() }
+        AppLog.write("speech-v2: 认准了是\(languages[active].name)，只留这一种识别器")
+        Task {
+            do { try await analyzer.setModules([keep]) }
+            catch { AppLog.write("speech-v2: 关掉其它识别器失败 \(error.localizedDescription)") }
+        }
+        onLocked?(languages[active])
+    }
+
+    /// 重新同时听所有候选语言（老师换语言了，或者认错了）
+    func relisten() {
+        guard let analyzer, locked else { return }
+        locked = false
+        confidentVotes = 0
+        driftVotes = 0
+        voicedWithoutText = 0
+        pendingSwitch = nil
+        for index in languages.indices where index != active {
+            transcribers[index] = Self.makeTranscriber(languages[index])
+            consumers[index] = consume(index: index, transcribers[index])
+            history[index] = ""
+            segment[index] = ""
+            unshown[index] = []
+        }
+        let all = transcribers
+        AppLog.write("speech-v2: 重新识别语言，同时听 \(languages.map(\.name).joined(separator: "/"))")
+        Task {
+            do { try await analyzer.setModules(all) }
+            catch { AppLog.write("speech-v2: 恢复识别器失败 \(error.localizedDescription)") }
+        }
+    }
+
     // MARK: - 结果与语言判定
 
     private func receive(index: Int, text: String, isFinal: Bool) {
-        guard index < segment.count else { return }
+        guard index < segment.count, !locked || index == active else { return }
         if isFinal {
             history[index] = String((history[index] + " " + text).suffix(160))
             segment[index] = ""
+            if index != active {
+                unshown[index].append((Date(), text))
+                unshown[index].removeAll { Date().timeIntervalSince($0.at) > 10 }
+            }
         } else {
             segment[index] = text
+        }
+        if index == active, text != lastActiveText {
+            lastActiveText = text
+            if text.contains(where: { $0.isLetter }) { voicedWithoutText = 0 }
         }
         if index == active {
             if isFinal {
@@ -198,9 +267,11 @@ final class AppleSpeechV2 {
     private func judgeLanguage() {
         guard languages.count > 1, Date().timeIntervalSince(lastJudgeAt) > 0.4 else { return }
         lastJudgeAt = Date()
+        if locked { watchLockedLanguage(); return }
         let recognizer = NLLanguageRecognizer()
         recognizer.languageConstraints = languages.map(\.nl)
         var scores: [Double?] = []
+        var sampleLetters: [Int] = []
         for (index, language) in languages.enumerated() {
             // 只看最近约 70 个字符；当前这段够长时只看当前这段，不带历史。
             // 历史里是这个识别器之前听别的语言时吐出的字，混进来会让切换慢好几秒（实测 5–8 秒）
@@ -208,11 +279,13 @@ final class AppleSpeechV2 {
             // 当前这段一个字都没有：这个识别器没听出东西（比如西语识别器听中文），
             // 不能拿它以前的历史来算分——历史全是西语，会让西语一直"赢"、永远不切换
             //（只剩标点也算没听出东西：实测西语识别器听中文时草稿只有一个 "."）
+            sampleLetters.append(0)
             guard current.contains(where: { $0.isLetter }) else { scores.append(nil); continue }
             let source = current.filter { $0.isLetter }.count >= (language.isCJK ? 6 : 15)
                 ? current : history[index] + " " + current
             let sample = String(source.suffix(70))
             let letters = sample.filter { $0.isLetter }.count
+            sampleLetters[index] = letters
             guard letters >= (language.isCJK ? 4 : 10) else { scores.append(nil); continue }
             recognizer.reset()
             recognizer.processString(sample)
@@ -226,6 +299,8 @@ final class AppleSpeechV2 {
         guard let best = scores.indices.max(by: { (scores[$0] ?? -1) < (scores[$1] ?? -1) }),
               let bestScore = scores[best] else { return }
         let activeScore = scores[active] ?? 0
+        if lockWhenConfident { checkConfidence(scores: scores, letters: sampleLetters) }
+        if locked { return }
         guard best != active, bestScore >= 0.7, activeScore < 0.4 else {
             pendingSwitch = nil
             return
@@ -237,14 +312,79 @@ final class AppleSpeechV2 {
         switchTo(best, scores: scores)
     }
 
+    /// 锁定后也不完全闭眼：识别器听到别的语言时，吐出来的字常常就是那种语言
+    /// （实测西语识别器听英语，出来的是通顺的英语）。只看这一个识别器的字，几乎不费电；
+    /// 连续两次不像自己这种语言（≤0.2）、像别的候选语言（≥0.5），就重新同时听，让正常的切换接手。
+    /// 误解锁代价很小：几秒后又会认准、重新锁定。
+    private var driftVotes = 0
+    private func watchLockedLanguage() {
+        let current = segment[active]
+        guard current.filter({ $0.isLetter }).count >= (languages[active].isCJK ? 6 : 20) else { return }
+        let recognizer = NLLanguageRecognizer()
+        recognizer.languageConstraints = languages.map(\.nl)
+        recognizer.processString(String(current.suffix(70)))
+        let hypotheses = recognizer.languageHypotheses(withMaximum: languages.count)
+        let mine = hypotheses[languages[active].nl] ?? 0
+        let other = hypotheses.filter { $0.key != languages[active].nl }.max { $0.value < $1.value }
+        if ProcessInfo.processInfo.environment["AULA_DEBUG_LID"] != nil {
+            print("LOCKED \(languages[active].name)=\(String(format: "%.2f", mine)) 其它最高=\(other.map { "\($0.key.rawValue) \(String(format: "%.2f", $0.value))" } ?? "-")")
+        }
+        if let other, other.value >= 0.5, mine < 0.2 {
+            driftVotes += 1
+            if driftVotes >= 2 {
+                driftVotes = 0
+                AppLog.write("speech-v2: 锁定的\(languages[active].name)识别器听到的像 \(other.key.rawValue)，重新识别语言")
+                relisten()
+                onUnlocked?()
+            }
+        } else {
+            driftVotes = 0
+        }
+    }
+
+    /// 锁定后有人在讲、锁定的识别器却一个字都不出（比如锁在西语、老师改讲中文）：
+    /// 有声音的时间攒够 5 秒还没出字，就重新识别
+    private var voicedWithoutText: Double = 0
+    private var lastActiveText = ""
+    private func noteAudio(seconds: Double, voiced: Bool) {
+        guard locked else { voicedWithoutText = 0; return }
+        if voiced { voicedWithoutText += seconds }
+        if voicedWithoutText >= 5 {
+            AppLog.write("speech-v2: 锁定的\(languages[active].name)识别器听了 5 秒有声音的音频没出字，重新识别语言")
+            relisten()
+            onUnlocked?()
+        }
+    }
+
+    /// 当前语言连续几次判得很稳（够长的一段话、它自己 ≥0.85、别的都不像）就锁定
+    private func checkConfidence(scores: [Double?], letters: [Int]) {
+        let language = languages[active]
+        let enough = letters[active] >= (language.isCJK ? 12 : 40)
+        let mine = scores[active] ?? 0
+        let othersQuiet = scores.indices.allSatisfy { $0 == active || (scores[$0] ?? 0) < 0.3 }
+        confidentVotes = enough && mine >= 0.85 && othersQuiet ? confidentVotes + 1 : 0
+        if confidentVotes >= 3 { lock() }
+    }
+
     private func switchTo(_ index: Int, scores: [Double?]) {
         let detail = zip(languages, scores).map { language, score in
             "\(language.name)=\(score.map { String(format: "%.2f", $0) } ?? "-")"
         }.joined(separator: " ")
         AppLog.write("speech-v2: 语言切换 \(languages[active].name) → \(languages[index].name)（\(detail)）")
         active = index
+        confidentVotes = 0
         lastPartial = ""
-        onLanguageChange?(languages[index], segment[index])
+        let backlog = unshown[index]
+            .filter { Date().timeIntervalSince($0.at) <= 10 }
+            .map(\.text).joined(separator: " ")
+        unshown[index] = []
+        if backlog.isEmpty {
+            onLanguageChange?(languages[index], segment[index])
+        } else {
+            // 新识别器切换前已经说完的句子：先对齐（跳过旧识别器已上屏的部分），再当作定稿补上
+            onLanguageChange?(languages[index], backlog)
+            onFinal?(backlog)
+        }
         // 新语言识别器手上已有的草稿立刻上屏
         if !segment[index].isEmpty {
             lastPartial = segment[index]
@@ -255,6 +395,13 @@ final class AppleSpeechV2 {
     /// 喂 16kHz 单声道 Int16 PCM。
     /// 识别器要的格式实测就是 16k/1ch/Int16，格式一致时直接投，不再 Int16→Float→Int16 来回转。
     func feed(int16 samples: [Int16]) {
+        if lockWhenConfident, !samples.isEmpty {
+            var energy: Double = 0
+            for sample in samples { energy += Double(sample) * Double(sample) }
+            let rms = (energy / Double(samples.count)).squareRoot()
+            let seconds = Double(samples.count) / 16000
+            DispatchQueue.main.async { [weak self] in self?.noteAudio(seconds: seconds, voiced: rms > 600) }
+        }
         guard !samples.isEmpty,
               let target = targetFormat,
               let continuation else { return }

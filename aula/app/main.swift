@@ -587,11 +587,28 @@ final class AppleLiveProbe {
         }
         speech.onLanguageChange = { [weak self] language, pending in
             guard let self else { return }
-            print("\(self.stamp()) ★ 语言切换 → \(language.name)")
+            print("\(self.stamp()) ★ 语言切换 → \(language.name)「\(pending)」")
             self.streamer.prime(shown: self.recentShown.suffix(3).joined(separator: " "), in: pending)
             self.translator.activate(source: language.translationCode, target: "zh-Hans")
         }
         speech.onError = { message in print("ERROR \(message)") }
+        let env = ProcessInfo.processInfo.environment
+        speech.lockWhenConfident = env["AULA_PROBE_LOCK"] != nil
+        speech.onLocked = { [weak self] language in
+            guard let self else { return }
+            print("\(self.stamp()) 🔒 认准了：\(language.name)，只留这一种")
+        }
+        speech.onUnlocked = { [weak self] in
+            guard let self else { return }
+            print("\(self.stamp()) 🔓 听着像换语言了，重新识别")
+        }
+        if let seconds = env["AULA_PROBE_RELISTEN_AT"].flatMap(Double.init) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5 + seconds) { [weak self] in
+                guard let self else { return }
+                print("\(self.stamp()) 🔓 重新识别语言")
+                self.speech.relisten()
+            }
+        }
         if let failure = speech.start(languages: languages) { print("启动失败 \(failure)"); exit(1) }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {

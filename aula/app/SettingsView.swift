@@ -219,6 +219,11 @@ struct SettingsView: View {
                     hint("同时听 \(settings.listeningLanguages.map(\.name).joined(separator: "、"))，"
                          + "按讲话内容自动切换（换语言后约 4 秒跟上），译文也跟着换。"
                          + "候选语言在上课窗口顶部的语言菜单里勾选，最多 \(SpokenLanguage.maxCandidates) 种，越少越准。")
+                    settingRow("认出后只听这一种") {
+                        Toggle("", isOn: $settings.lockDetectedLanguage).labelsHidden()
+                    }
+                    hint("开头几秒同时听，认准是哪种语言后关掉其它识别器，和固定一种一样省电。"
+                         + "老师换了语言会自己重新识别（大约慢几秒），也可以在语言菜单里点「重新识别语言」。")
                 } else {
                     settingRow("识别语言") {
                         Picker("", selection: $settings.fixedLanguage) {
