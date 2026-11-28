@@ -126,6 +126,9 @@ cp -Rc "$RUNTIME/python" "$APP_DIR/Contents/Resources/python"
 mkdir -p "$APP_DIR/Contents/Resources/lib"
 cp -Rc "$RUNTIME/lib/aula" "$APP_DIR/Contents/Resources/lib/aula"
 
+# App 图标：scripts/icon/make_icon.swift 画的，改图标后重新生成 aula/app/Resources/aula.icns
+cp "$ROOT/aula/app/Resources/aula.icns" "$APP_DIR/Contents/Resources/aula.icns"
+
 cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -143,16 +146,14 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
     <string>0.8.0</string>
     <key>CFBundleVersion</key>
     <string>1</string>
+    <key>CFBundleIconFile</key>
+    <string>aula</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>aula 需要麦克风把课堂上老师说的话转写成文字并翻译。</string>
-    <key>NSSpeechRecognitionUsageDescription</key>
-    <string>aula 用系统语音识别把课堂音频转成字幕（可选引擎，默认使用本地 whisper）。</string>
-    <key>NSAudioCaptureUsageDescription</key>
-    <string>aula 抓取系统播放的声音，用于给网课生成实时双语字幕。</string>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>aula 用系统语音识别把课堂音频转成字幕（可选引擎，默认使用本地 whisper）。</string>
     <key>NSAudioCaptureUsageDescription</key>

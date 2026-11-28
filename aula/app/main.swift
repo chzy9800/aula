@@ -842,9 +842,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         installSignalHandlers()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem.button?.image = NSImage(systemSymbolName: "waveform.badge.magnifyingglass",
-                                          accessibilityDescription: "aula")
-        statusItem.button?.image?.isTemplate = true
+        statusItem.button?.image = MenuBarGlyph.image(.dimmed)
         statusItem.button?.toolTip = "aula · 课堂到笔记"
         statusItem.button?.target = self
         statusItem.button?.action = #selector(handleStatusItemClick)
@@ -902,17 +900,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// 菜单栏图标三态。用户扫一眼就知道现在是在录、闲置、还是出了问题。
     private func refreshMenuIcon() {
-        let symbol: String
+        // 和 App 图标同款的气泡：听课时实心，闲置空心，服务没好时半透明；出错用系统的警告三角
+        let image: NSImage?
         switch classStore.phase {
         case .listening, .starting:
-            symbol = "waveform.circle.fill"
+            image = MenuBarGlyph.image(.live)
         case .failed:
-            symbol = "exclamationmark.triangle.fill"
+            image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "aula")
+            image?.isTemplate = true
         case .stopping, .idle:
-            symbol = sidecar.state == .ready ? "waveform" : "waveform.slash"
+            image = MenuBarGlyph.image(sidecar.state == .ready ? .idle : .dimmed)
         }
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "aula")
-        image?.isTemplate = true
         statusItem.button?.image = image
     }
 
