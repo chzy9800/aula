@@ -282,6 +282,20 @@ struct ClassView: View {
 
     // MARK: - 逐句列表
 
+    /// 列表底部锚点：放在草稿行之后，高度就是给悬浮控制条留的空白。
+    /// 之前滚到「最后一条定稿句」而不是草稿，正在说的那句常被压在控制条下面看不到。
+    private static let bottomAnchor = "transcript-bottom"
+
+    /// 任何会让底部内容变高的变化：新句、最后一句译文到达/被精修替换、草稿原文或译文更新
+    private var bottomSignature: Int {
+        var hasher = Hasher()
+        hasher.combine(store.lines.count)
+        hasher.combine(store.lines.last?.target)
+        hasher.combine(store.draft?.source)
+        hasher.combine(store.draft?.target)
+        return hasher.finalize()
+    }
+
     private var transcript: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -297,17 +311,36 @@ struct ClassView: View {
                         draftRow(draft)
                             .id(-1)
                     }
+                    Color.clear
+                        .frame(height: 84)     // 给悬浮控制条留出空间
+                        .id(Self.bottomAnchor)
                 }
                 .padding(.horizontal, 22)
                 .padding(.top, 22)
-                .padding(.bottom, 96)      // 给悬浮控制条留出空间
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .onChange(of: store.lines.count) { _ in
-                scrollToBottom(proxy)
+            .modifier(FollowTracker(following: $store.followLatest))
+            .onChange(of: bottomSignature) { _ in
+                // 用户往上翻着看旧句子时不抢滚动条；跟随模式下才自动到底
+                if store.followLatest { scrollToBottom(proxy) }
             }
-            .onChange(of: store.draft?.source) { _ in
-                scrollToBottom(proxy)
+            .overlay(alignment: .bottom) {
+                if !store.followLatest && !store.lines.isEmpty {
+                    Button {
+                        store.followLatest = true
+                        scrollToBottom(proxy)
+                    } label: {
+                        Label("回到最新", systemImage: "arrow.down")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(.regularMaterial))
+                            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08)))
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.bottom, 74)
+                    .transition(.opacity)
+                }
             }
             .mask(alignment: .center) {
                 if style.fadeMask {
@@ -334,11 +367,7 @@ struct ClassView: View {
 
     private func scrollToBottom(_ proxy: ScrollViewProxy) {
         withAnimation(.easeOut(duration: 0.18)) {
-            if let last = store.lines.last {
-                proxy.scrollTo(last.id, anchor: .bottom)
-            } else {
-                proxy.scrollTo(-1, anchor: .bottom)
-            }
+            proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
         }
     }
 
@@ -422,7 +451,6 @@ struct ClassView: View {
         }
         .frame(maxWidth: .infinity, alignment: style.alignment.frameAlignment)
         .opacity(0.85)
-        .animation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true), value: draft.source)
     }
 
     // MARK: - 空态
@@ -638,5 +666,26 @@ private struct OutlineModifier: ViewModifier {
 extension View {
     func outlinedIfNeeded(_ enabled: Bool) -> some View {
         modifier(OutlineModifier(enabled: enabled))
+    }
+}
+
+/// 判断用户是不是手动离开了底部（macOS 15+ 才有滚动阶段 API；更老的系统一直跟随）。
+/// 只在**用户拖动/滚轮结束**时更新，程序自己滚动和内容变高都不算，避免误判。
+private struct FollowTracker: ViewModifier {
+    @Binding var following: Bool
+
+    func body(content: Content) -> some View {
+        if #available(macOS 15.0, *) {
+            content.onScrollPhaseChange { oldPhase, newPhase, context in
+                guard newPhase == .idle,
+                      oldPhase == .tracking || oldPhase == .interacting || oldPhase == .decelerating else { return }
+                let geometry = context.geometry
+                let distance = geometry.contentSize.height
+                    - (geometry.contentOffset.y + geometry.containerSize.height)
+                following = distance < 120
+            }
+        } else {
+            content
+        }
     }
 }

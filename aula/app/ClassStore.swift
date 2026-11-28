@@ -74,6 +74,8 @@ final class ClassStore: ObservableObject {
     @Published private(set) var healthAsr = ""
     @Published private(set) var lines: [Line] = []
     @Published private(set) var draft: Line?
+    /// 主界面是否跟随最新一句自动滚动（用户往上翻就暂停）。放这里而不是视图 @State，原因同下。
+    @Published var followLatest = true
     @Published private(set) var statusText = "未开始"
     @Published private(set) var sessionTitle = ""
     @Published private(set) var asrLabel = ""
@@ -118,6 +120,7 @@ final class ClassStore: ObservableObject {
     private var sentenceStreamer = SentenceStreamer()
     /// 草稿译文节流：最多每 0.5s 翻一次正在说的那半句
     private var lastDraftTranslateAt = Date.distantPast
+    private var draftTranslateWork: DispatchWorkItem?
     /// 段落静音阈值可调，所以 VAD 要能按当前设置重建
     private var vad: VadSegmenter
     private let engine = AVAudioEngine()
@@ -336,7 +339,14 @@ final class ClassStore: ObservableObject {
     /// 好处是首字快（框架自带分段，不用等静音），代价是需要语音识别授权与语言包。
     private func beginAppleMode() {
         DispatchQueue.main.async { self.setPhase(.starting, "正在启动 Apple 语音识别…") }
-        appleSeq = 0
+        // 之前每次开始都把 appleSeq 清零，但课堂和屏幕上的句子都还是上一轮的——
+        // 新句子和旧句子 id 撞号，译文按 id 写回时写到了旧句子上，新句子永远停在「…▌」，
+        // 重复 id 还让列表渲染和自动滚动乱跳。现在：每次开始新课堂就真的开新课堂；
+        // 续用当前课堂时，编号接着已有的最大值往后数。
+        if settings.newSessionEachStart { appleSessionId = nil }
+        followLatest = true
+        draft = nil
+        sentenceStreamer.reset()
         bindAppleCallbacks()
         if #available(macOS 26.0, *), useAppleV2 {
             if let failure = appleSpeechV2.start(locale: "es-ES") {
@@ -418,22 +428,43 @@ final class ClassStore: ObservableObject {
 
     /// 正在说的半句：上屏原文，并（节流）补一个低延迟草稿译文
     private func showDraft(_ tail: String) {
+        draftTranslateWork?.cancel()
         guard !tail.isEmpty else { draft = nil; return }
-        // 新译文回来前先留着上一条草稿译文，避免字幕闪空
-        let previous = draft?.target ?? ""
+        // 同一句在长：先留着上一条草稿译文，避免闪空。
+        // 换成下一句了：旧译文是上一句的，必须清掉（之前会把上一句的译文挂在新句子下面）。
+        var previous = ""
+        if let old = draft, !old.target.isEmpty, Self.sameSentence(old.source, tail) {
+            previous = old.target
+        }
         draft = Line(id: draftKey, source: tail, target: previous,
                      refined: false, latencyMs: 0, at: Date(), streaming: true)
-        guard settings.translationEngine == .apple, #available(macOS 15.0, *),
-              appleTranslator.supportsDraft,
-              Date().timeIntervalSince(lastDraftTranslateAt) > 0.5 else { return }
+        // 一两个词没有上下文，机翻常错（"Bueno" → "利益"），至少 3 个词再翻草稿
+        guard SentenceStreamer.words(tail).count >= 3,
+              settings.translationEngine == .apple, settings.outputMode != .sourceOnly,
+              #available(macOS 15.0, *), appleTranslator.supportsDraft else { return }
+        // 节流到 0.5s 一次，但最后一条一定要翻（尾随触发）：
+        // 之前被节流掉的最后一次草稿永远不翻，草稿译文停在半句。
+        let wait = 0.5 - Date().timeIntervalSince(lastDraftTranslateAt)
+        let work = DispatchWorkItem { [weak self] in self?.translateDraftNow(tail) }
+        draftTranslateWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, wait), execute: work)
+    }
+
+    private func translateDraftNow(_ tail: String) {
+        guard #available(macOS 15.0, *) else { return }
         lastDraftTranslateAt = Date()
         appleTranslator.translateDraft(tail) { [weak self] translated in
             guard let self, let translated, var current = self.draft else { return }
-            // 草稿已经换成下一句了（开头对不上），这个译文作废
-            guard current.source.hasPrefix(String(tail.prefix(12))) else { return }
+            guard Self.sameSentence(tail, current.source) else { return }   // 已经换句，作废
             current.target = translated
             self.draft = current
         }
+    }
+
+    /// 两条草稿是不是同一句：前 12 个字符一致
+    static func sameSentence(_ a: String, _ b: String) -> Bool {
+        let n = min(12, a.count, b.count)
+        return n > 0 && a.prefix(n) == b.prefix(n)
     }
 
     /// Apple 识别出的一句：先上屏原文，再异步补译文
@@ -537,6 +568,7 @@ final class ClassStore: ObservableObject {
 
     /// Apple 模式也需要一节课来落库：纯 HTTP 建，不走 WebSocket
     private func ensureAppleSession() {
+        defer { appleSeq = lines.map(\.id).max().map { max($0, 0) } ?? 0 }
         guard appleSessionId == nil else { return }
         let title = Self.defaultTitle()
         guard let session = Sidecar.post(baseURL + "/api/sessions", payload: ["title": title]),
@@ -615,6 +647,7 @@ final class ClassStore: ObservableObject {
     }
 
     private func teardownCapture() {
+        draftTranslateWork?.cancel()
         stopApple()
         if #available(macOS 15.0, *) {
             appleTranslator.deactivate()
