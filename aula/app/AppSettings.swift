@@ -179,6 +179,8 @@ final class AppSettings: ObservableObject {
     @Published var whisperModel: WhisperModel { didSet { persist() } }
     @Published var toneStyle: ToneStyle { didSet { persist() } }
     @Published var translationEngine: TranslationEngine { didSet { persist() } }
+    /// Apple 本地翻译先出，再交给服务端大模型精修（术语、上下文更准，约 2 秒后替换）
+    @Published var llmRefine: Bool { didSet { persist() } }
     @Published var outputMode: OutputMode { didSet { persist() } }
     @Published var transcriptionSpeed: TranscriptionSpeed { didSet { persist() } }
     @Published var translationPriority: TranslationPriority { didSet { persist() } }
@@ -211,6 +213,7 @@ final class AppSettings: ObservableObject {
         engineKind = EngineKind(rawValue: defaults.string(forKey: Self.prefix + "engine") ?? "") ?? .whisper
         whisperModel = WhisperModel(rawValue: defaults.string(forKey: Self.prefix + "whisperModel") ?? "") ?? .medium
         translationEngine = TranslationEngine(rawValue: defaults.string(forKey: Self.prefix + "transEngine") ?? "") ?? .apple
+        llmRefine = defaults.object(forKey: Self.prefix + "llmRefine") as? Bool ?? true
         toneStyle = ToneStyle(rawValue: defaults.string(forKey: Self.prefix + "tone") ?? "") ?? .casual
         outputMode = OutputMode(rawValue: defaults.string(forKey: Self.prefix + "outputMode") ?? "") ?? .bilingual
         translationPriority = TranslationPriority(rawValue: defaults.string(forKey: Self.prefix + "transPriority") ?? "") ?? .speed
@@ -244,6 +247,7 @@ final class AppSettings: ObservableObject {
         defaults.set(whisperModel.rawValue, forKey: Self.prefix + "whisperModel")
         defaults.set(whisperModel.modelName, forKey: Self.prefix + "asrModel")
         defaults.set(translationEngine.rawValue, forKey: Self.prefix + "transEngine")
+        defaults.set(llmRefine, forKey: Self.prefix + "llmRefine")
         defaults.set(toneStyle.rawValue, forKey: Self.prefix + "tone")
         defaults.set(outputMode.rawValue, forKey: Self.prefix + "outputMode")
         defaults.set(translationPriority.rawValue, forKey: Self.prefix + "transPriority")

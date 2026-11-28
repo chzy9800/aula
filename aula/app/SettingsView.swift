@@ -384,12 +384,12 @@ struct SettingsView: View {
             }
             hint(settings.translationEngine.note)
             if settings.translationEngine == .apple {
-                // 选了 Apple 本地翻译，服务商/模型确实用不上——但不能让用户以为"没有选项"
-                hint("当前用 Apple 本地翻译，不经过服务端模型。想看可选模型就上面切到「服务端（LLM/MT）」。")
-            }
-            if settings.translationEngine == .apple {
-                // 选了 Apple 本地翻译，服务商/模型确实用不上——但不能让用户以为"没有选项"
-                hint("当前用 Apple 本地翻译，不经过服务端模型。想看可选模型就上面切到「服务端（LLM/MT）」。")
+                settingRow("大模型精修") {
+                    Toggle("", isOn: $settings.llmRefine).labelsHidden()
+                }
+                hint(settings.llmRefine
+                     ? "Apple 译文先出（约 0.3 秒），服务端大模型随后精修专业术语与上下文（约 2 秒后替换，绿点表示已精修）。"
+                     : "只用 Apple 本地翻译，不经过服务端模型。专业术语可能译得不准。")
             }
             if settings.translationEngine == .server && !providerStore.providers.isEmpty {
                 settingRow("翻译服务商") {

@@ -149,6 +149,21 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["seq"], 1)
 
+    def test_refine_falls_back_to_apple_target(self):
+        """Apple 译文送来精修：大模型失败时存 fallback_target，不留空译文"""
+        sid = self.new_session()
+
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("gateway down")
+
+        self.app.state.engines.translator.translate = boom
+        response = self.client.post(
+            f"/api/sessions/{sid}/utterance",
+            json={"source": "Hola", "translate": True, "fallback_target": "你好（Apple）"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["target"], "你好（Apple）")
+
     # —— 总结与导出 ——
 
     def test_summary_flow(self):

@@ -281,6 +281,9 @@ def create_app(settings: Optional[config.Settings] = None) -> FastAPI:
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("补录翻译失败（原文保留）：%s", exc)
                     target = ""
+        # Apple 本地译文先上屏、再送来让大模型精修：精修失败就存本地译文，不留空
+        if not target:
+            target = str(payload.get("fallback_target") or "").strip()
 
         return store.add_utterance(
             db_path,

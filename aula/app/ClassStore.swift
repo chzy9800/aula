@@ -452,10 +452,14 @@ final class ClassStore: ObservableObject {
                 guard let index = self.lines.firstIndex(where: { $0.id == seq }) else { return }
                 if let translated, !translated.isEmpty {
                     self.lines[index].target = translated
-                    self.lines[index].refined = true
+                    self.lines[index].refined = false
                     self.speech.speak(translated, settings: self.settings)
                     self.lines[index].streaming = false
-                    self.persistLine(seq: seq, source: text, target: translated, sid: sid)
+                    if self.settings.llmRefine, self.serviceReady {
+                        self.refineOnServer(seq: seq, text: text, appleTarget: translated, sid: sid)
+                    } else {
+                        self.persistLine(seq: seq, source: text, target: translated, sid: sid)
+                    }
                     return
                 }
                 // 关键：Apple 翻译失败不能静默——否则就是"有原文没译文"，用户以为坏了。
@@ -492,6 +496,32 @@ final class ClassStore: ObservableObject {
                     AppLog.write("translate: 服务端也没给译文，这句留空（原文已保留）")
                 }
                 self.lines[index].streaming = false
+            }
+        }
+    }
+
+    /// 大模型精修：Apple 译文已上屏，这里让服务端 LLM（带术语表和上下文）重译一遍，
+    /// 回来就替换并标绿点；失败则服务端存 Apple 译文（fallback_target），一句只入库一次。
+    private func refineOnServer(seq: Int, text: String, appleTarget: String, sid: String?) {
+        guard let sid else { return }
+        let url = baseURL + "/api/sessions/\(sid)/utterance"
+        let started = Date()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Sidecar.post(url, payload: ["source": text, "translate": true,
+                                                     "fallback_target": appleTarget], timeout: 40)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let refined = (result?["target"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let elapsed = Date().timeIntervalSince(started)
+                guard !refined.isEmpty, refined != appleTarget,
+                      let index = self.lines.firstIndex(where: { $0.id == seq }) else {
+                    AppLog.write(String(format: "refine: %.2fs 没有更好的译文，保留 Apple 译文", elapsed))
+                    return
+                }
+                self.lines[index].target = refined
+                self.lines[index].refined = true
+                AppLog.write(String(format: "refine: %.2fs「%@」→「%@」",
+                                    elapsed, String(appleTarget.prefix(20)), String(refined.prefix(20))))
             }
         }
     }

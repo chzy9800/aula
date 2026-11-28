@@ -165,6 +165,8 @@ struct ClassView: View {
 
     /// 优先用 WebSocket 的 asrLabel；还没连上时用 health 里的值，别显示"未连接"
     private var providerLabel: String {
+        // Apple 引擎不走 whisper，别显示服务端的 whisper 型号（之前一直显示 whisper/small）
+        if settings.engineKind == .apple { return "Apple 语音" }
         if !store.asrLabel.isEmpty { return store.asrLabel }
         if !store.healthAsr.isEmpty { return store.healthAsr }
         return store.serviceReady ? "未连接" : "启动中"
