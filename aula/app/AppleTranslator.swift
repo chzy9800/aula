@@ -61,7 +61,9 @@ final class AppleTranslator: ObservableObject {
             let from = Locale.Language(identifier: source)
             let to = Locale.Language(identifier: target)
             let high = TranslationSession(installedSource: from, target: to, preferredStrategy: .highFidelity)
-            let low = TranslationSession(installedSource: from, target: to, preferredStrategy: .lowLatency)
+            // 草稿也用 highFidelity：和定稿同一个模型，草稿译文被定稿替换时措辞基本一致，
+            // 只是补全句子，不会整句换说法（lowLatency 快 0.2s，但前后两版差太多，看着在跳）
+            let low = TranslationSession(installedSource: from, target: to, preferredStrategy: .highFidelity)
             finalSession = high
             draftSession = low
             AppLog.write("apple-translate: 直接会话已建立（macOS 26）")

@@ -109,6 +109,20 @@ struct ClassView: View {
                         Text(settings.translationEngine == .apple ? "✓ Apple 本地" : "Apple 本地")
                     }
                 }
+                if settings.translationEngine == .apple {
+                    Section("大模型精修") {
+                        Button {
+                            settings.llmRefine = true
+                        } label: {
+                            Text(settings.llmRefine ? "✓ 开：先出译文，约 2 秒后换成更准的" : "开：先出译文，约 2 秒后换成更准的")
+                        }
+                        Button {
+                            settings.llmRefine = false
+                        } label: {
+                            Text(settings.llmRefine ? "关：直接翻译，译文不再变" : "✓ 关：直接翻译，译文不再变")
+                        }
+                    }
+                }
                 if settings.translationEngine == .server {
                     if providerStore.providers.isEmpty {
                         Text("服务启动后可用")
@@ -156,7 +170,7 @@ struct ClassView: View {
 
     /// 工具条上显示当前翻译来源：Apple 本地 或 服务商/模型
     private var translateLabel: String {
-        if settings.translationEngine == .apple { return "Apple 本地" }
+        if settings.translationEngine == .apple { return settings.llmRefine ? "Apple 本地 · 精修" : "Apple 本地" }
         if providerStore.currentModel.isEmpty {
             return providerStore.currentProvider.isEmpty ? "翻译模型" : providerStore.currentProvider
         }

@@ -16,14 +16,18 @@ struct SentenceStreamer {
 
     /// 当前这段（两个 final 之间）已定稿的词数
     private(set) var committedWords = 0
+    /// 已定稿部分的最后几个词（归一化）。草稿/定稿重新断句、增删词时，
+    /// 光按词数切会错位（实测 final 丢了句首的 "Esto"），用它在新文本里对位。
+    private var anchor: [String] = []
     var settleWords = 2
     var maxWords = 32
 
     /// 喂一条草稿。返回新定稿的句子和剩下没说完的尾巴。
     mutating func update(volatile text: String) -> (sentences: [String], tail: String) {
         let words = Self.words(text)
-        guard words.count > committedWords else { return ([], "") }
-        let rest = Array(words[committedWords...])
+        let start = startIndex(in: words)
+        guard words.count > start else { return ([], "") }
+        let rest = Array(words[start...])
         var pieces = Self.split(rest)   // 每个元素是一句的词
         var tail: [String] = []
         if let last = pieces.last, !Self.endsSentence(last.last ?? "") {
@@ -41,9 +45,14 @@ struct SentenceStreamer {
             tail = Array(tail[cut...])
         }
         var out: [String] = []
+        var consumed = start
         for piece in pieces {
-            committedWords += piece.count
+            consumed += piece.count
             if let sentence = Self.clean(piece) { out.append(sentence) }
+        }
+        if !pieces.isEmpty {
+            committedWords = consumed
+            anchor = Array(words[..<consumed].suffix(3)).map(Self.normalize)
         }
         return (out, tail.joined(separator: " "))
     }
@@ -51,12 +60,38 @@ struct SentenceStreamer {
     /// final 到了：把这段没定稿的部分全部定稿，并开始新的一段。
     mutating func finish(final text: String) -> [String] {
         let words = Self.words(text)
-        let rest = words.count > committedWords ? Array(words[committedWords...]) : []
+        let start = startIndex(in: words)
+        let rest = words.count > start ? Array(words[start...]) : []
         committedWords = 0
+        anchor = []
         return Self.split(rest).compactMap(Self.clean)
     }
 
-    mutating func reset() { committedWords = 0 }
+    mutating func reset() {
+        committedWords = 0
+        anchor = []
+    }
+
+    /// 已定稿部分在新文本里结束于哪个词：在预期位置附近找锚点，找不到再退回按词数
+    func startIndex(in words: [String]) -> Int {
+        guard committedWords > 0 else { return 0 }
+        guard !anchor.isEmpty else { return min(committedWords, words.count) }
+        let normalized = words.map(Self.normalize)
+        let lower = max(anchor.count, committedWords - 6)
+        let upper = min(words.count, committedWords + 6)
+        if lower <= upper {
+            let candidates = (lower...upper).sorted { abs($0 - committedWords) < abs($1 - committedWords) }
+            for end in candidates where Array(normalized[(end - anchor.count)..<end]) == anchor {
+                return end
+            }
+        }
+        return min(committedWords, words.count)
+    }
+
+    /// 比较用：小写、去标点
+    static func normalize(_ word: String) -> String {
+        word.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
 
     // MARK: - 工具
 

@@ -121,6 +121,10 @@ final class ClassStore: ObservableObject {
     /// 草稿译文节流：最多每 0.5s 翻一次正在说的那半句
     private var lastDraftTranslateAt = Date.distantPast
     private var draftTranslateWork: DispatchWorkItem?
+    /// 当前草稿译文对应的原文词数（只增不改用）
+    private var draftTranslatedWords = 0
+    /// 当前草稿上显示的译文对应的词数（防止慢回来的旧结果覆盖新结果）
+    private var draftShownWords = 0
     /// 段落静音阈值可调，所以 VAD 要能按当前设置重建
     private var vad: VadSegmenter
     private let engine = AVAudioEngine()
@@ -414,48 +418,69 @@ final class ClassStore: ObservableObject {
             appleSpeechV2.onPartial = { [weak self] text in
                 guard let self else { return }
                 let result = self.sentenceStreamer.update(volatile: text)
-                for sentence in result.sentences { self.commitAppleLine(sentence) }
+                for sentence in result.sentences { self.commitAppleLine(sentence, placeholder: self.draftPlaceholder(for: sentence)) }
                 self.showDraft(result.tail)
             }
             appleSpeechV2.onFinal = { [weak self] text in
                 guard let self else { return }
-                for sentence in self.sentenceStreamer.finish(final: text) { self.commitAppleLine(sentence) }
+                for sentence in self.sentenceStreamer.finish(final: text) { self.commitAppleLine(sentence, placeholder: self.draftPlaceholder(for: sentence)) }
                 self.draft = nil
             }
             appleSpeechV2.onError = failure
         }
     }
 
-    /// 正在说的半句：上屏原文，并（节流）补一个低延迟草稿译文
+    /// 正在说的半句：上屏原文，并补一个**只增不改**的草稿译文。
+    ///
+    /// 之前每 0.5s 把整个半句重翻一遍：句尾那几个词识别器还在改，中文语序也跟着重排，
+    /// 草稿译文一直在跳。现在只翻"稳定前缀"——到最后一个逗号/分号为止，
+    /// 没有逗号就去掉最后 3 个还在变的词；而且前缀至少长了 3 个词才重翻。
     private func showDraft(_ tail: String) {
         draftTranslateWork?.cancel()
         guard !tail.isEmpty else { draft = nil; return }
-        // 同一句在长：先留着上一条草稿译文，避免闪空。
-        // 换成下一句了：旧译文是上一句的，必须清掉（之前会把上一句的译文挂在新句子下面）。
         var previous = ""
-        if let old = draft, !old.target.isEmpty, Self.sameSentence(old.source, tail) {
-            previous = old.target
+        if let old = draft, Self.sameSentence(old.source, tail) {
+            previous = old.target       // 同一句：留着已有译文（可能还在路上，别重置计数）
+        } else {
+            draftTranslatedWords = 0
+            draftShownWords = 0
         }
         draft = Line(id: draftKey, source: tail, target: previous,
                      refined: false, latencyMs: 0, at: Date(), streaming: true)
-        // 一两个词没有上下文，机翻常错（"Bueno" → "利益"），至少 3 个词再翻草稿
-        guard SentenceStreamer.words(tail).count >= 3,
-              settings.translationEngine == .apple, settings.outputMode != .sourceOnly,
+        guard settings.translationEngine == .apple, settings.outputMode != .sourceOnly,
               #available(macOS 15.0, *), appleTranslator.supportsDraft else { return }
-        // 节流到 0.5s 一次，但最后一条一定要翻（尾随触发）：
-        // 之前被节流掉的最后一次草稿永远不翻，草稿译文停在半句。
-        let wait = 0.5 - Date().timeIntervalSince(lastDraftTranslateAt)
-        let work = DispatchWorkItem { [weak self] in self?.translateDraftNow(tail) }
+        let words = SentenceStreamer.words(tail)
+        let stable = Self.stablePrefixCount(words)
+        // 按"已发出"的词数判断：之前按"已返回"判断，上一条还在路上时又发一条，0.3s 内连变两次
+        guard stable >= 4, stable >= draftTranslatedWords + 3 else { return }
+        draftTranslatedWords = stable
+        let prefix = words[..<stable].joined(separator: " ")
+        let wait = 0.6 - Date().timeIntervalSince(lastDraftTranslateAt)
+        let work = DispatchWorkItem { [weak self] in self?.translateDraftNow(prefix, words: stable) }
         draftTranslateWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + max(0, wait), execute: work)
     }
 
-    private func translateDraftNow(_ tail: String) {
+    /// 草稿里"不会再变"的词数：最后一个子句标点为止；没有就去掉末尾 3 个词
+    static func stablePrefixCount(_ words: [String]) -> Int {
+        if let index = words.dropLast().lastIndex(where: { word in
+            guard let last = word.last else { return false }
+            return ",;:".contains(last)
+        }) {
+            return index + 1
+        }
+        return max(0, words.count - 3)
+    }
+
+    private func translateDraftNow(_ prefix: String, words: Int) {
         guard #available(macOS 15.0, *) else { return }
         lastDraftTranslateAt = Date()
-        appleTranslator.translateDraft(tail) { [weak self] translated in
+        appleTranslator.translateDraft(prefix) { [weak self] translated in
             guard let self, let translated, var current = self.draft else { return }
-            guard Self.sameSentence(tail, current.source) else { return }   // 已经换句，作废
+            guard Self.sameSentence(prefix, current.source) else { return }   // 已经换句，作废
+            guard words >= self.draftShownWords else { return }               // 只增不改
+            self.draftShownWords = words
+            AppLog.write("draft: \(words)词「\(String(prefix.suffix(24)))」→「\(String(translated.suffix(20)))」")
             current.target = translated
             self.draft = current
         }
@@ -468,11 +493,21 @@ final class ClassStore: ObservableObject {
     }
 
     /// Apple 识别出的一句：先上屏原文，再异步补译文
-    private func commitAppleLine(_ text: String) {
+    /// 刚说完的这句如果正是草稿那句，先把草稿译文挂上去，等正式译文（约 0.3s）替换——
+    /// 不再出现"草稿消失 → 空白「…」→ 译文"的闪一下。
+    private func draftPlaceholder(for sentence: String) -> String {
+        guard let draft, !draft.target.isEmpty, Self.sameSentence(draft.source, sentence) else { return "" }
+        draftTranslatedWords = 0
+        draftShownWords = 0
+        return draft.target
+    }
+
+    private func commitAppleLine(_ text: String, placeholder: String = "") {
         guard !text.isEmpty else { return }
         appleSeq += 1
         let seq = appleSeq
-        lines.append(Line(id: seq, source: text, target: "",
+        if !placeholder.isEmpty { AppLog.write("commit: #\(seq) 先挂草稿译文「\(String(placeholder.suffix(20)))」") }
+        lines.append(Line(id: seq, source: text, target: placeholder,
                           refined: false, latencyMs: 0, at: Date(), streaming: true))
         let sid = appleSessionId
 

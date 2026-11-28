@@ -179,7 +179,8 @@ final class AppSettings: ObservableObject {
     @Published var whisperModel: WhisperModel { didSet { persist() } }
     @Published var toneStyle: ToneStyle { didSet { persist() } }
     @Published var translationEngine: TranslationEngine { didSet { persist() } }
-    /// Apple 本地翻译先出，再交给服务端大模型精修（术语、上下文更准，约 2 秒后替换）
+    /// Apple 本地翻译先出，再交给服务端大模型精修（术语、上下文更准，约 2 秒后替换）。
+    /// 默认关：用户反馈译文"先出一版、2 秒后又变一版"来回变，看着累。要术语准再手动开。
     @Published var llmRefine: Bool { didSet { persist() } }
     @Published var outputMode: OutputMode { didSet { persist() } }
     @Published var transcriptionSpeed: TranscriptionSpeed { didSet { persist() } }
@@ -213,7 +214,12 @@ final class AppSettings: ObservableObject {
         engineKind = EngineKind(rawValue: defaults.string(forKey: Self.prefix + "engine") ?? "") ?? .whisper
         whisperModel = WhisperModel(rawValue: defaults.string(forKey: Self.prefix + "whisperModel") ?? "") ?? .medium
         translationEngine = TranslationEngine(rawValue: defaults.string(forKey: Self.prefix + "transEngine") ?? "") ?? .apple
-        llmRefine = defaults.object(forKey: Self.prefix + "llmRefine") as? Bool ?? true
+        // 上一版默认开并已写进 UserDefaults，这里一次性改回关
+        if defaults.object(forKey: "aula.migrated.llmRefineOff") == nil {
+            defaults.set(false, forKey: Self.prefix + "llmRefine")
+            defaults.set(true, forKey: "aula.migrated.llmRefineOff")
+        }
+        llmRefine = defaults.object(forKey: Self.prefix + "llmRefine") as? Bool ?? false
         toneStyle = ToneStyle(rawValue: defaults.string(forKey: Self.prefix + "tone") ?? "") ?? .casual
         outputMode = OutputMode(rawValue: defaults.string(forKey: Self.prefix + "outputMode") ?? "") ?? .bilingual
         translationPriority = TranslationPriority(rawValue: defaults.string(forKey: Self.prefix + "transPriority") ?? "") ?? .speed

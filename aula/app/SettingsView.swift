@@ -388,8 +388,8 @@ struct SettingsView: View {
                     Toggle("", isOn: $settings.llmRefine).labelsHidden()
                 }
                 hint(settings.llmRefine
-                     ? "Apple 译文先出（约 0.3 秒），服务端大模型随后精修专业术语与上下文（约 2 秒后替换，绿点表示已精修）。"
-                     : "只用 Apple 本地翻译，不经过服务端模型。专业术语可能译得不准。")
+                     ? "Apple 译文先出（约 0.3 秒），服务端大模型随后精修专业术语与上下文（约 2 秒后替换，绿点表示已精修）。译文会变一次。"
+                     : "默认：字幕出来就直接翻译，译文出来后不再变。专业术语可能不如精修准。主界面翻译菜单里也能开关。")
             }
             if settings.translationEngine == .server && !providerStore.providers.isEmpty {
                 settingRow("翻译服务商") {
