@@ -88,8 +88,10 @@ struct MenuBarPanelView: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 7) {
-                Circle().fill(statusColor).frame(width: 7, height: 7)
-                Text(statusLabel).font(.system(size: 12.5, weight: .semibold))
+                StatusDot(color: store.phase.color(serviceReady: store.serviceReady),
+                          live: store.phase == .listening)
+                Text(store.phase.label(serviceReady: store.serviceReady))
+                    .font(.system(size: 12.5, weight: .semibold))
                 Spacer()
                 if store.phase == .listening {
                     Text(store.elapsedLabel)
@@ -97,7 +99,7 @@ struct MenuBarPanelView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            Text(store.languagePair)
+            Text(store.languagePair + " · " + store.sourceKind.shortLabel)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
 
@@ -107,20 +109,19 @@ struct MenuBarPanelView: View {
                 HStack(spacing: 6) {
                     Image(systemName: store.canStop ? "stop.fill" : "play.fill")
                         .font(.system(size: 10, weight: .bold))
+                        .symbolSwap()
                     Text(store.canStop ? "停止听课" : "开始听课")
                         .font(.system(size: 12.5, weight: .semibold))
                     Spacer()
-                    Text(store.canStop || store.canStart ? "⌥⌘R" : "")
-                        .font(.system(size: 10).monospaced())
-                        .opacity(0.7)
+                    Text("⌥⌘R")
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .opacity(0.75)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .foregroundStyle(.white)
-                .background(RoundedRectangle(cornerRadius: 8)
-                    .fill(store.canStart || store.canStop ? Theme.teal : Theme.teal.opacity(0.4)))
+                .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PillButtonStyle(fill: store.canStop ? Color(nsColor: .systemRed) : Theme.teal,
+                                         horizontal: 13, vertical: 8))
+            .animation(Motion.snappy, value: store.canStop)
             .disabled(!store.canStart && !store.canStop)
         }
         .padding(14)
@@ -141,10 +142,10 @@ struct MenuBarPanelView: View {
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-            } else if let draft = store.draft {
+            } else if let draft = store.displayDraft {
                 Text("正在识别").font(.system(size: 10)).foregroundStyle(.tertiary)
                 Text(draft.source)
-                    .font(.system(size: 12).italic())
+                    .font(.system(size: 12))
                     .lineLimit(2)
                     .foregroundStyle(.secondary)
             } else {
@@ -156,7 +157,7 @@ struct MenuBarPanelView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if !store.lines.isEmpty {
-                Text("\(store.lines.count) 句 · \(providerLabel)")
+                Text("\(store.lines.count) 句 · \(store.engineLabel)")
                     .font(.system(size: 10).monospacedDigit())
                     .foregroundStyle(.tertiary)
             }
@@ -187,33 +188,19 @@ struct MenuBarPanelView: View {
             .padding(.vertical, 7)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .foregroundStyle(.secondary)
+        .buttonStyle(TileButtonStyle())
     }
+}
 
-    // MARK: 状态
-
-    private var statusLabel: String {
-        switch store.phase {
-        case .listening: return "正在聆听"
-        case .starting: return "启动中"
-        case .stopping: return "收尾中"
-        case .failed: return "出错了"
-        case .idle: return store.serviceReady ? "已停止" : "服务启动中"
-        }
-    }
-
-    private var statusColor: Color {
-        switch store.phase {
-        case .listening: return .red
-        case .starting, .stopping, .failed: return .orange
-        case .idle: return store.serviceReady ? Color.secondary : Color.orange
-        }
-    }
-
-    private var providerLabel: String {
-        if !store.asrLabel.isEmpty { return store.asrLabel }
-        if !store.healthAsr.isEmpty { return store.healthAsr }
-        return "未连接"
+/// 面板底部的快捷入口：按下有浅底色，不是死按钮
+private struct TileButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(configuration.isPressed ? Color.primary : Color.secondary)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.primary.opacity(configuration.isPressed ? 0.08 : 0))
+            )
+            .animation(Motion.snappy, value: configuration.isPressed)
     }
 }

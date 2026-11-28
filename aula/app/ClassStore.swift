@@ -62,14 +62,18 @@ final class ClassStore: ObservableObject {
         }
     }
 
-    @Published var sourceKind: SourceKind = .microphone
+    /// 音源选择要记住：之前每次重启都回到「麦克风」，用系统声音听网课的人每次都得重选
+    @Published var sourceKind: SourceKind = SourceKind(
+        rawValue: UserDefaults.standard.string(forKey: "aula.sourceKind") ?? "") ?? .microphone {
+        didSet { UserDefaults.standard.set(sourceKind.rawValue, forKey: "aula.sourceKind") }
+    }
     @Published private(set) var phase: Phase = .idle
     /// 服务侧状态：与听课状态分开，服务还在起的时候界面要能自己变，
     /// 不能等用户碰一下控件才重绘。
     @Published private(set) var serviceStatus = "服务启动中…"
     @Published private(set) var serviceReady = false
     /// 真实语言对（来自 /api/health），空态副标题用它而不是硬编码
-    @Published private(set) var languagePair = "西班牙语 to 中文"
+    @Published private(set) var languagePair = "西班牙语 → 中文"
     /// 服务端配置的转写 provider，就绪后立刻可显示（不必等 WebSocket）
     @Published private(set) var healthAsr = ""
     @Published private(set) var lines: [Line] = []
@@ -90,6 +94,14 @@ final class ClassStore: ObservableObject {
     @Published private(set) var statusText = "未开始"
     @Published private(set) var sessionTitle = ""
     @Published private(set) var asrLabel = ""
+
+    /// 界面上显示的识别引擎名：Apple 引擎不走 whisper，别显示服务端的 whisper 型号
+    var engineLabel: String {
+        if settings.engineKind == .apple { return "Apple 语音" }
+        if !asrLabel.isEmpty { return asrLabel }
+        if !healthAsr.isEmpty { return healthAsr }
+        return serviceReady ? "未连接" : "启动中"
+    }
     @Published private(set) var lastError: String = ""
     @Published private(set) var elapsed: TimeInterval = 0
     @Published private(set) var digest: String?
@@ -863,7 +875,7 @@ final class ClassStore: ObservableObject {
             if let translate = health["translate"] as? [String: Any] {
                 let src = Self.languageName(translate["source_lang"] as? String)
                 let dst = Self.languageName(translate["target_lang"] as? String)
-                pair = "\(src) to \(dst)"
+                pair = "\(src) → \(dst)"
             }
             DispatchQueue.main.async {
                 guard let self else { return }

@@ -29,7 +29,6 @@ final class AppleTranslator: ObservableObject {
     private var finalChain: Task<Void, Never>?
     private var draftBusy = false
     private var draftQueued: (text: String, completion: (String?) -> Void)?
-    private var bridgeWindow: NSWindow?
     private var pending: [(text: String, completion: (String?) -> Void)] = []
     private var sourceLang = "es"
     private var targetLang = "zh-Hans"
@@ -77,25 +76,8 @@ final class AppleTranslator: ObservableObject {
             }
             return
         }
-        // 不再自建窗口：实测 .borderless + 高透明度 + 1×1 的窗口不会触发
-        // .translationTask（探针 20 秒超时）。必须挂在真正可见的窗口上——
-        // 由主界面的 TranslationHook 负责（见 ClassView）。
-        if false {
-            // 实测：1×1 + alpha 0.01 的窗口**不会**触发 .translationTask（探针 20s 超时）。
-            // 换成 200×120 + alpha 0.02 这种"真实尺寸的隐形窗"才正常——
-            // 系统似乎按尺寸/面积判断窗口是否"可见"。放在屏幕右上角外沿，不挡内容。
-            let window = NSWindow(contentRect: NSRect(x: 40, y: 40, width: 200, height: 120),
-                                  styleMask: [.borderless],
-                                  backing: .buffered, defer: false)
-            window.isOpaque = false
-            window.alphaValue = 0.02
-            window.ignoresMouseEvents = true
-            window.level = .normal
-            window.collectionBehavior = [.canJoinAllSpaces, .stationary]
-            window.contentView = NSHostingView(rootView: TranslationBridge(translator: self))
-            bridgeWindow = window
-        }
-        bridgeWindow?.orderFrontRegardless()
+        // macOS 15–25：会话只能从 SwiftUI 的 .translationTask 拿到，由主界面上的
+        // TranslationHook 负责（隐形窗不会触发，必须挂在真正可见的窗口上）。
         // 换语言对就重建会话
         configuration = TranslationSession.Configuration(
             source: Locale.Language(identifier: source),
@@ -104,7 +86,6 @@ final class AppleTranslator: ObservableObject {
     }
 
     func deactivate() {
-        bridgeWindow?.orderOut(nil)
         session = nil
         finalSession = nil
         draftSession = nil
@@ -250,19 +231,6 @@ struct TranslationHook: View {
             .translationTask(translator.configuration) { session in
                 FileHandle.standardError.write("[hook] translationTask 触发\n".data(using: .utf8)!)
                 AppLog.write("apple-translate: 会话已建立")
-                translator.attach(session)
-            }
-    }
-}
-
-@available(macOS 15.0, *)
-private struct TranslationBridge: View {
-    @ObservedObject var translator: AppleTranslator
-
-    var body: some View {
-        Color.clear
-            .frame(width: 1, height: 1)
-            .translationTask(translator.configuration) { session in
                 translator.attach(session)
             }
     }

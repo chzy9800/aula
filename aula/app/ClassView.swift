@@ -32,10 +32,15 @@ struct ClassView: View {
     var onToggleCaptions: () -> Void = {}
     var onDiagnose: () -> Void = {}
 
+    /// 标题栏与工具条合成一行：窗口用透明标题栏 + 空 NSToolbar（统一高度 52pt），
+    /// 红绿灯垂直居中，工具条内容从红绿灯右边开始。
+    static let titlebarHeight: CGFloat = 52
+    static let trafficLightInset: CGFloat = 90
+
     var body: some View {
         VStack(spacing: 0) {
             toolbar
-            Divider().opacity(0.22)
+            Divider().opacity(0.18)
             ZStack(alignment: .bottom) {
                 transcript
                 controlBar
@@ -45,127 +50,127 @@ struct ClassView: View {
         }
         .frame(minWidth: 760, minHeight: 540)
         .background(background)
+        .ignoresSafeArea(.container, edges: .top)
+        .background { translationHook }
         .sheet(isPresented: $store.showDigestSheet) {
             DigestSheet(store: store)
         }
     }
 
-    // MARK: - 工具条
+    /// macOS 15–25 的 Apple 翻译会话只能从可见窗口里的 .translationTask 拿到。
+    /// macOS 26+ 直接建会话，这个钩子不会被触发。
+    @ViewBuilder
+    private var translationHook: some View {
+        if #available(macOS 15.0, *) {
+            TranslationHook(translator: AppleTranslator.shared)
+        }
+    }
+
+    // MARK: - 工具条（在标题栏里）
 
     private var toolbar: some View {
-        HStack(spacing: 14) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(statusColor)
-                    .frame(width: 7, height: 7)
-                Text(statusLabel)
+        HStack(spacing: 12) {
+            HStack(spacing: 7) {
+                StatusDot(color: store.phase.color(serviceReady: store.serviceReady),
+                          live: store.phase == .listening)
+                Text(store.phase.label(serviceReady: store.serviceReady))
                     .font(.system(size: 12, weight: .medium))
+                    .crossfadeText(store.phase.label(serviceReady: store.serviceReady))
+                if store.phase == .listening {
+                    Text(store.elapsedLabel)
+                        .font(.system(size: 12, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .transition(.opacity)
+                }
             }
             .padding(.horizontal, 11)
             .padding(.vertical, 5)
-            .background(Capsule().fill(Color.primary.opacity(0.055)))
-            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.07)))
+            .background(Capsule(style: .continuous).fill(Color.primary.opacity(0.055)))
+            .animation(Motion.snappy, value: store.phase == .listening)
 
-            HStack(spacing: 5) {
-                Image(systemName: "character.book.closed")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                Text(store.languagePair)
-                    .font(.system(size: 12, weight: .medium))
-            }
+            Text(store.languagePair)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
 
             Spacer(minLength: 8)
 
-            if store.phase == .listening {
-                Text(store.elapsedLabel)
-                    .font(.system(size: 12, weight: .medium).monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-
             HStack(spacing: 5) {
-                Image(systemName: "waveform")
-                    .font(.system(size: 10))
-                Text(providerLabel)
-                    .font(.system(size: 11.5, weight: .medium))
+                Image(systemName: "waveform").font(.system(size: 10, weight: .medium))
+                Text(store.engineLabel).font(.system(size: 11.5, weight: .medium))
             }
             .foregroundStyle(Theme.teal)
-            .padding(.horizontal, 11)
+            .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .background(Capsule().fill(Theme.teal.opacity(0.12)))
+            .background(Capsule(style: .continuous).fill(Theme.teal.opacity(0.12)))
+            .help("识别引擎（在设置 → 转写里切换）")
 
-            // 翻译模型下拉：**始终显示**。里面连引擎一起切，
-            // 否则选了 Apple 本地就看不到"有哪些模型可选"，用户以为没做。
-            Menu {
-                Section("翻译引擎") {
-                    Button {
-                        settings.translationEngine = .server
-                        providerStore.refresh()
-                    } label: {
-                        Text(settings.translationEngine == .server ? "✓ 服务端（LLM/MT）" : "服务端（LLM/MT）")
-                    }
-                    Button {
-                        settings.translationEngine = .apple
-                    } label: {
-                        Text(settings.translationEngine == .apple ? "✓ Apple 本地" : "Apple 本地")
-                    }
-                }
-                if settings.translationEngine == .apple {
-                    Section("大模型精修") {
-                        Button {
-                            settings.llmRefine = true
-                        } label: {
-                            Text(settings.llmRefine ? "✓ 开：先出译文，约 2 秒后换成更准的" : "开：先出译文，约 2 秒后换成更准的")
-                        }
-                        Button {
-                            settings.llmRefine = false
-                        } label: {
-                            Text(settings.llmRefine ? "关：直接翻译，译文不再变" : "✓ 关：直接翻译，译文不再变")
-                        }
-                    }
-                }
-                if settings.translationEngine == .server {
-                    if providerStore.providers.isEmpty {
-                        Text("服务启动后可用")
-                    } else {
-                        Section("服务商") {
-                            ForEach(providerStore.providers) { preset in
-                                Button {
-                                    providerStore.select(provider: preset.id)
-                                } label: {
-                                    Text(preset.id == providerStore.currentProvider
-                                         ? "✓ \(preset.label)" : preset.label)
-                                }
-                            }
-                        }
-                        Section("模型（\(providerStore.currentProvider)）") {
-                            ForEach(providerStore.modelsForCurrent, id: \.self) { name in
-                                Button {
-                                    providerStore.selectModel(name)
-                                } label: {
-                                    Text(name == providerStore.currentModel ? "✓ \(name)" : name)
-                                }
-                            }
-                        }
-                    }
-                }
-            } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "character.bubble").font(.system(size: 10))
-                        Text(translateLabel).font(.system(size: 11.5, weight: .medium))
-                        Image(systemName: "chevron.down").font(.system(size: 8))
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Capsule().fill(Color.primary.opacity(0.06)))
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help("切换翻译服务商与模型")
-                .onAppear { providerStore.refresh() }
+            translationMenu
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 10)
+        .padding(.leading, Self.trafficLightInset)
+        .padding(.trailing, 16)
+        .frame(height: Self.titlebarHeight)
+    }
+
+    /// 翻译菜单：用系统 Picker，勾选标记是原生的，不再手拼 "✓ "
+    private var translationMenu: some View {
+        Menu {
+            Picker("翻译引擎", selection: Binding(
+                get: { settings.translationEngine },
+                set: { engine in
+                    settings.translationEngine = engine
+                    if engine == .server { providerStore.refresh() }
+                })) {
+                Text("Apple 本地").tag(AppSettings.TranslationEngine.apple)
+                Text("服务端（LLM/MT）").tag(AppSettings.TranslationEngine.server)
+            }
+            .pickerStyle(.inline)
+
+            if settings.translationEngine == .apple {
+                Picker("大模型精修", selection: $settings.llmRefine) {
+                    Text("关：直接翻译，译文不再变").tag(false)
+                    Text("开：先出译文，约 2 秒后换成更准的").tag(true)
+                }
+                .pickerStyle(.inline)
+            }
+
+            if settings.translationEngine == .server {
+                if providerStore.providers.isEmpty {
+                    Text("服务启动后可用")
+                } else {
+                    Picker("服务商", selection: Binding(
+                        get: { providerStore.currentProvider },
+                        set: { providerStore.select(provider: $0) })) {
+                        ForEach(providerStore.providers) { preset in
+                            Text(preset.label).tag(preset.id)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                    Picker("模型", selection: Binding(
+                        get: { providerStore.currentModel },
+                        set: { providerStore.selectModel($0) })) {
+                        ForEach(providerStore.modelsForCurrent, id: \.self) { name in
+                            Text(name).tag(name)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "character.bubble").font(.system(size: 10))
+                Text(translateLabel).font(.system(size: 11.5, weight: .medium))
+                Image(systemName: "chevron.down").font(.system(size: 7.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Capsule(style: .continuous).fill(Color.primary.opacity(0.06)))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("切换翻译引擎、精修与模型")
+        .onAppear { providerStore.refresh() }
     }
 
     /// 工具条上显示当前翻译来源：Apple 本地 或 服务商/模型
@@ -175,34 +180,6 @@ struct ClassView: View {
             return providerStore.currentProvider.isEmpty ? "翻译模型" : providerStore.currentProvider
         }
         return providerStore.currentModel
-    }
-
-    /// 优先用 WebSocket 的 asrLabel；还没连上时用 health 里的值，别显示"未连接"
-    private var providerLabel: String {
-        // Apple 引擎不走 whisper，别显示服务端的 whisper 型号（之前一直显示 whisper/small）
-        if settings.engineKind == .apple { return "Apple 语音" }
-        if !store.asrLabel.isEmpty { return store.asrLabel }
-        if !store.healthAsr.isEmpty { return store.healthAsr }
-        return store.serviceReady ? "未连接" : "启动中"
-    }
-
-    private var statusLabel: String {
-        switch store.phase {
-        case .listening: return "正在聆听"
-        case .starting: return "启动中"
-        case .stopping: return "收尾中"
-        case .failed: return "出错了"
-        case .idle: return store.serviceReady ? "已停止" : "服务启动中"
-        }
-    }
-
-    private var statusColor: Color {
-        switch store.phase {
-        case .listening: return .red
-        case .starting, .stopping: return .orange
-        case .failed: return .orange
-        case .idle: return store.serviceReady ? Color.secondary : Color.orange
-        }
     }
 
     // MARK: - 悬浮控制条
@@ -215,18 +192,17 @@ struct ClassView: View {
                 HStack(spacing: 6) {
                     Image(systemName: store.canStop ? "stop.fill" : "play.fill")
                         .font(.system(size: 10.5, weight: .bold))
+                        .symbolSwap()
                     Text(store.canStop ? "停止" : "开始")
                         .font(.system(size: 12.5, weight: .semibold))
                 }
-                .padding(.horizontal, 17)
-                .padding(.vertical, 8)
-                .foregroundStyle(.white)
-                .background(Capsule().fill(store.canStart || store.canStop
-                                           ? Theme.teal : Theme.teal.opacity(0.4)))
+                .frame(minWidth: 52)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PillButtonStyle(fill: store.canStop ? Color(nsColor: .systemRed) : Theme.teal))
+            .animation(Motion.snappy, value: store.canStop)
             .disabled(!store.canStart && !store.canStop)
             .keyboardShortcut("r", modifiers: [.command, .option])
+            .help(store.canStop ? "停止听课（⌥⌘R）" : "开始听课（⌥⌘R）")
 
             sourceSegment
 
@@ -243,7 +219,7 @@ struct ClassView: View {
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "ellipsis").font(.system(size: 11))
-                    Text("更多控制").font(.system(size: 12))
+                    Text("更多").font(.system(size: 12))
                 }
                 .padding(.horizontal, 11)
                 .padding(.vertical, 7)
@@ -257,50 +233,61 @@ struct ClassView: View {
             Text("\(store.lines.count) 句")
                 .font(.system(size: 11.5).monospacedDigit())
                 .foregroundStyle(.secondary)
-                .padding(.trailing, 6)
+                .numericTransition(store.lines.count)
+                .padding(.trailing, 8)
         }
         .padding(7)
+        .fixedSize(horizontal: false, vertical: true)
         .background(
-            Capsule()
+            Capsule(style: .continuous)
                 .fill(.regularMaterial)
-                .shadow(color: .black.opacity(0.09), radius: 12, y: 4)
+                .shadow(color: .black.opacity(0.10), radius: 14, y: 5)
         )
-        .overlay(Capsule().strokeBorder(Color.white.opacity(0.16)))
+        .overlay(Capsule(style: .continuous).strokeBorder(Color.primary.opacity(0.06)))
     }
 
-    /// 音源分段：选中项用不透明底色凸起，未选中透明——和 AirTranslate 底栏一致
+    /// 音源分段：选中底块在两项之间滑动，而不是闪现
+    private static let segmentWidth: CGFloat = 74
+
     private var sourceSegment: some View {
-        HStack(spacing: 1) {
-            ForEach([ClassStore.SourceKind.systemAudio, .microphone]) { kind in
-                Button {
-                    if store.phase == .idle { store.sourceKind = kind }
-                } label: {
-                    Text(kind.shortLabel)
-                        .font(.system(size: 12, weight: store.sourceKind == kind ? .semibold : .regular))
-                        .foregroundStyle(store.sourceKind == kind ? Color.primary : Color.secondary)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .background(
-                            Capsule().fill(store.sourceKind == kind
-                                           ? Theme.segmentSelected : Color.clear)
-                        )
+        let kinds: [ClassStore.SourceKind] = [.systemAudio, .microphone]
+        let index = CGFloat(kinds.firstIndex(of: store.sourceKind) ?? 0)
+        return ZStack(alignment: .leading) {
+            Capsule(style: .continuous)
+                .fill(Theme.segmentSelected)
+                .shadow(color: .black.opacity(0.08), radius: 2, y: 1)
+                .frame(width: Self.segmentWidth, height: 26)
+                .offset(x: index * Self.segmentWidth)
+                .animation(Motion.ifAllowed(Motion.snappy), value: store.sourceKind)
+            HStack(spacing: 0) {
+                ForEach(kinds) { kind in
+                    Button {
+                        if store.phase == .idle || store.phase == .failed { store.sourceKind = kind }
+                    } label: {
+                        Text(kind.shortLabel)
+                            .font(.system(size: 12, weight: store.sourceKind == kind ? .semibold : .regular))
+                            .foregroundStyle(store.sourceKind == kind ? Color.primary : Color.secondary)
+                            .frame(width: Self.segmentWidth, height: 26)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
-                .disabled(store.phase != .idle)
             }
         }
+        .fixedSize()
         .padding(3)
-        .background(Capsule().fill(Color.primary.opacity(0.06)))
-        .help(store.sourceKind.hint)
+        .background(Capsule(style: .continuous).fill(Color.primary.opacity(0.06)))
+        .opacity(store.phase == .idle || store.phase == .failed ? 1 : 0.55)
+        .disabled(!(store.phase == .idle || store.phase == .failed))
+        .help(store.phase == .idle ? store.sourceKind.hint : "听课中不能切换声音来源")
     }
 
     // MARK: - 逐句列表
 
     /// 列表底部锚点：放在草稿行之后，高度就是给悬浮控制条留的空白。
-    /// 之前滚到「最后一条定稿句」而不是草稿，正在说的那句常被压在控制条下面看不到。
     private static let bottomAnchor = "transcript-bottom"
 
-    /// 任何会让底部内容变高的变化：新句、最后一句译文到达/被精修替换、草稿原文或译文更新
+    /// 任何会让底部内容变高的变化：新句、最后一句译文到达/被替换、草稿多出一行
     private var bottomSignature: Int {
         var hasher = Hasher()
         hasher.combine(store.lines.count)
@@ -315,24 +302,32 @@ struct ClassView: View {
     private var transcript: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 16) {
+                LazyVStack(alignment: .leading, spacing: 18) {
                     if store.lines.isEmpty && store.displayDraft == nil {
                         emptyState
+                            .transition(.opacity)
                     }
                     ForEach(store.lines) { line in
                         row(line)
                             .id(line.id)
+                            .transition(Motion.reduced
+                                        ? .opacity
+                                        : .asymmetric(insertion: .opacity.combined(with: .offset(y: 10)),
+                                                      removal: .opacity))
                     }
                     if let draft = store.displayDraft {
                         draftRow(draft)
                             .id(-1)
+                            .transition(.opacity)
                     }
                     Color.clear
                         .frame(height: 84)     // 给悬浮控制条留出空间
                         .id(Self.bottomAnchor)
                 }
-                .padding(.horizontal, 22)
-                .padding(.top, 22)
+                .animation(Motion.arrive, value: store.lines.count)
+                .animation(Motion.swap, value: store.displayDraft == nil)
+                .padding(.horizontal, 26)
+                .padding(.top, 20)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .modifier(FollowTracker(following: $store.followLatest))
@@ -341,28 +336,35 @@ struct ClassView: View {
                 if store.followLatest { scrollToBottom(proxy) }
             }
             .overlay(alignment: .bottom) {
-                if !store.followLatest && !store.lines.isEmpty {
-                    Button {
-                        store.followLatest = true
-                        scrollToBottom(proxy)
-                    } label: {
-                        Label("回到最新", systemImage: "arrow.down")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(Capsule().fill(.regularMaterial))
-                            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08)))
+                Group {
+                    if !store.followLatest && !store.lines.isEmpty {
+                        Button {
+                            store.followLatest = true
+                            scrollToBottom(proxy)
+                        } label: {
+                            Label("回到最新", systemImage: "arrow.down")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(Capsule(style: .continuous).fill(.regularMaterial)
+                                    .shadow(color: .black.opacity(0.10), radius: 8, y: 3))
+                                .overlay(Capsule(style: .continuous).strokeBorder(Color.primary.opacity(0.08)))
+                        }
+                        .buttonStyle(.plain)
+                        .keyboardShortcut(.downArrow, modifiers: .command)
+                        .help("回到最新一句（⌘↓）")
+                        .padding(.bottom, 74)
+                        .transition(Motion.reduced ? .opacity
+                                    : .opacity.combined(with: .offset(y: 12)))
                     }
-                    .buttonStyle(.plain)
-                    .padding(.bottom, 74)
-                    .transition(.opacity)
                 }
+                .animation(Motion.arrive, value: store.followLatest)
             }
             .mask(alignment: .center) {
                 if style.fadeMask {
                     VStack(spacing: 0) {
                         LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
-                            .frame(height: 22)
+                            .frame(height: 18)
                         Rectangle().fill(.black)
                         LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
                             .frame(height: 22)
@@ -382,27 +384,23 @@ struct ClassView: View {
     }
 
     private func scrollToBottom(_ proxy: ScrollViewProxy) {
-        withAnimation(.easeOut(duration: 0.18)) {
+        withAnimation(Motion.ifAllowed(.easeOut(duration: 0.2))) {
             proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
         }
     }
 
     private func row(_ line: ClassStore.Line) -> some View {
-        VStack(alignment: style.alignment.horizontal, spacing: 5) {
+        VStack(alignment: style.alignment.horizontal, spacing: 4) {
             HStack(spacing: 7) {
-                Text(stamp(line.at))
-                    .font(.system(size: 9.5).monospacedDigit())
+                Text(Stamp.clock(line.at))
+                    .font(.system(size: 10).monospacedDigit())
                     .foregroundStyle(.tertiary)
-                if line.latencyMs > 0 {
-                    Text("\(line.latencyMs)ms")
-                        .font(.system(size: 9.5).monospacedDigit())
-                        .foregroundStyle(.quaternary)
-                }
                 if line.refined {
                     Circle()
-                        .fill(Color.green.opacity(0.55))
+                        .fill(Color(nsColor: .systemGreen).opacity(0.7))
                         .frame(width: 4, height: 4)
                         .help("这句已由大模型精译")
+                        .transition(.opacity)
                 }
                 if !line.speaker.isEmpty {
                     Text(line.speaker)
@@ -415,70 +413,116 @@ struct ClassView: View {
                 }
             }
             if settings.outputMode != .translationOnly {
-            Text(line.source)
-                .font(.system(size: style.sourceFontSize))
-                .foregroundStyle(style.sourceColor)
-                .multilineTextAlignment(style.alignment.swiftUI)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-            }
-            if settings.outputMode != .sourceOnly {
-            HStack(alignment: .firstTextBaseline, spacing: 2) {
-                Text(displayTarget(line))
-                    .font(.system(size: style.fontSize))
-                    .foregroundStyle(line.target.isEmpty && !line.streaming
-                                     ? Color.secondary : style.textColor)
-                    .italic(line.target.isEmpty && !line.streaming)
+                Text(line.source)
+                    .font(.system(size: style.sourceFontSize))
+                    .foregroundStyle(style.sourceColor)
                     .multilineTextAlignment(style.alignment.swiftUI)
-                    .outlinedIfNeeded(style.outline)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
-                if line.streaming {
-                    // 光标表示"这句还没写完"——流式到达时比一个空格更能说明状态
-                    Text("▌")
-                        .font(.system(size: style.fontSize - 1))
-                        .foregroundStyle(style.textColor.opacity(0.5))
+            }
+            if settings.outputMode != .sourceOnly {
+                HStack(alignment: .lastTextBaseline, spacing: 3) {
+                    Text(displayTarget(line))
+                        .font(.system(size: style.fontSize, weight: .medium))
+                        .foregroundStyle(line.target.isEmpty && !line.streaming
+                                         ? Color.secondary : style.textColor)
+                        .multilineTextAlignment(style.alignment.swiftUI)
+                        .outlinedIfNeeded(style.outline)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        // 草稿译文 → 整句译文、精修替换：交叉淡化，不硬切
+                        .crossfadeText(line.target)
+                    if line.streaming {
+                        LiveCaret(height: style.fontSize * 0.95, color: Theme.teal)
+                            .alignmentGuide(.lastTextBaseline) { $0[.bottom] - 2 }
+                    }
                 }
             }
-            }
         }
         .frame(maxWidth: .infinity, alignment: style.alignment.frameAlignment)
+        .contentShape(Rectangle())
+        .contextMenu {
+            Button("复制译文") { Clipboard.copy(line.target) }
+                .disabled(line.target.isEmpty)
+            Button("复制原文") { Clipboard.copy(line.source) }
+            Button("复制双语") { Clipboard.copy(line.source + "\n" + line.target) }
+        }
     }
 
-    /// 草稿行：浅色斜体，表示"还在说，别当真"
+    /// 草稿行：正在说的那句。降低不透明度 + 末尾闪烁光标表示"还没说完"。
+    /// 不用斜体：中文没有真斜体，系统会硬拉成歪字，难看也难读。
     private func draftRow(_ draft: ClassStore.Line) -> some View {
-        VStack(alignment: style.alignment.horizontal, spacing: 5) {
+        VStack(alignment: style.alignment.horizontal, spacing: 4) {
+            Text(" ")
+                .font(.system(size: 10))
+                .hidden()       // 与定稿行的时间戳行对齐，草稿变定稿时不跳位
             if settings.outputMode != .translationOnly {
-                Text(draft.source)
-                    .font(.system(size: style.sourceFontSize))
-                    .italic()
-                    .foregroundStyle(style.sourceColor.opacity(0.75))
-                    .multilineTextAlignment(style.alignment.swiftUI)
-                    .fixedSize(horizontal: false, vertical: true)
+                HStack(alignment: .lastTextBaseline, spacing: 3) {
+                    Text(draft.source)
+                        .font(.system(size: style.sourceFontSize))
+                        .foregroundStyle(style.sourceColor.opacity(0.8))
+                        .multilineTextAlignment(style.alignment.swiftUI)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if settings.outputMode == .sourceOnly || draft.target.isEmpty {
+                        LiveCaret(height: style.sourceFontSize, color: Theme.teal)
+                    }
+                }
             }
             if settings.outputMode != .sourceOnly, !draft.target.isEmpty {
-                Text(draft.target)
-                    .font(.system(size: style.fontSize))
-                    .italic()
-                    .foregroundStyle(style.textColor.opacity(0.8))
-                    .multilineTextAlignment(style.alignment.swiftUI)
-                    .fixedSize(horizontal: false, vertical: true)
+                HStack(alignment: .lastTextBaseline, spacing: 3) {
+                    Text(draft.target)
+                        .font(.system(size: style.fontSize, weight: .medium))
+                        .foregroundStyle(style.textColor.opacity(0.62))
+                        .multilineTextAlignment(style.alignment.swiftUI)
+                        .fixedSize(horizontal: false, vertical: true)
+                    LiveCaret(height: style.fontSize * 0.95, color: Theme.teal)
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: style.alignment.frameAlignment)
-        .opacity(0.85)
     }
 
     // MARK: - 空态
 
     private var emptyState: some View {
-        VStack(spacing: 15) {
+        Group {
+            if store.phase == .listening || store.phase == .starting {
+                listeningState
+            } else {
+                readyState
+            }
+        }
+        .animation(Motion.swap, value: store.phase == .listening)
+    }
+
+    /// 已经在听、还没出第一句：别再显示"准备好开始"和一个灰掉的按钮
+    private var listeningState: some View {
+        VStack(spacing: 14) {
+            AudioBars()
+            Text(store.phase == .starting ? "正在启动…" : "正在聆听")
+                .font(.system(size: 26, weight: .semibold))
+            Text(store.phase == .starting
+                 ? "马上就好"
+                 : "\(store.sourceKind.label) · 老师一开口，字幕和译文就会出现在这里")
+                .font(.system(size: 12.5))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 440)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(minHeight: 400)
+        .padding(.bottom, 40)
+        .transition(.opacity)
+    }
+
+    private var readyState: some View {
+        VStack(spacing: 14) {
             AudioBars()
 
-            Text("已准备好开始聆听")
-                .font(.system(size: 28, weight: .semibold))
+            Text("准备好开始听课")
+                .font(.system(size: 26, weight: .semibold))
 
-            Text(store.languagePair + (providerLabel.isEmpty ? "" : " · \(providerLabel)"))
+            Text(store.languagePair + " · " + store.engineLabel)
                 .font(.system(size: 12.5))
                 .foregroundStyle(.secondary)
 
@@ -487,34 +531,31 @@ struct ClassView: View {
             } label: {
                 HStack(spacing: 7) {
                     Image(systemName: "play.fill").font(.system(size: 11, weight: .bold))
-                    Text("开始聆听").font(.system(size: 13.5, weight: .semibold))
+                    Text("开始听课").font(.system(size: 13.5, weight: .semibold))
                 }
-                .padding(.horizontal, 24)
-                .padding(.vertical, 11)
-                .foregroundStyle(.white)
-                .background(Capsule().fill(store.canStart ? Theme.teal : Theme.teal.opacity(0.4)))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PillButtonStyle(fill: Theme.teal, horizontal: 24, vertical: 11))
             .disabled(!store.canStart)
-            .padding(.top, 2)
+            .padding(.top, 4)
 
-            Text(store.sourceKind.hint)
-                .font(.system(size: 11))
-                .foregroundStyle(.tertiary)
+            Text(store.sourceKind.hint + " · ⌥⌘R 随时开始或停止")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 440)
 
             if let hint = serviceHint {
                 Text(hint)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.orange)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Color(nsColor: .systemOrange))
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 440)
             }
         }
         .frame(maxWidth: .infinity)
-        .frame(minHeight: 420)
+        .frame(minHeight: 400)
         .padding(.bottom, 40)
+        .transition(.opacity)
     }
 
     private var serviceHint: String? {
@@ -524,15 +565,7 @@ struct ClassView: View {
     }
 
     private var background: some View {
-        ZStack {
-            Rectangle().fill(.ultraThinMaterial)
-        }
-    }
-
-    private func stamp(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
-        return formatter.string(from: date)
+        Rectangle().fill(.ultraThinMaterial)
     }
 }
 
@@ -561,7 +594,7 @@ enum Theme {
 /// 用 TimelineView 驱动，不需要 @State（本机没有 SwiftUI 宏插件）。
 private struct AudioBars: View {
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 12.0)) { context in
+        TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: Motion.reduced)) { context in
             let t = context.date.timeIntervalSinceReferenceDate
             HStack(alignment: .center, spacing: 3) {
                 ForEach(0..<14, id: \.self) { index in
@@ -643,9 +676,7 @@ struct DigestSheet: View {
 
     private func copyToPasteboard() {
         guard let digest = store.digest else { return }
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(digest, forType: .string)
+        Clipboard.copy(digest)
     }
 
     private func saveToFile() {

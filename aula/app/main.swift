@@ -786,12 +786,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if launchArgs.contains("--probe-apple-assets") {
             exit(runAppleAssetsProbe())
         }
-        if launchArgs.contains("--probe-apple-translate") {
-            exit(runAppleTranslateProbe())
-        }
-        if launchArgs.contains("--probe-apple-assets") {
-            exit(runAppleAssetsProbe())
-        }
         if let index = launchArgs.firstIndex(of: "--probe-apple-live") {
             let path = launchArgs.count > index + 1 ? launchArgs[index + 1] : ""
             if #available(macOS 26.0, *) {
@@ -974,18 +968,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func showClass(_ sender: Any?) {
         if classWindow == nil {
             let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 780, height: 560),
-                styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                contentRect: NSRect(x: 0, y: 0, width: 820, height: 600),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                 backing: .buffered,
                 defer: false
             )
             window.title = "aula · 上课"
             window.isReleasedWhenClosed = false
+            // 标题栏与 SwiftUI 工具条合成一行：透明标题栏 + 空的统一样式工具栏
+            //（工具栏把标题栏撑到 52pt，红绿灯垂直居中），标题文字隐藏
+            window.titlebarAppearsTransparent = true
+            window.titleVisibility = .hidden
+            let toolbar = NSToolbar(identifier: "aula.class")
+            toolbar.showsBaselineSeparator = false
+            window.toolbar = toolbar
+            window.toolbarStyle = .unified
+            window.isMovableByWindowBackground = true
+            window.minSize = NSSize(width: 760, height: 540)
             window.contentView = NSHostingView(rootView: ClassView(store: classStore, style: captionStyle, settings: settings, providerStore: providerStore,
                                           onOpenSettings: { [weak self] in self?.showSettings(nil) },
                                           onToggleCaptions: { [weak self] in self?.toggleCaptions(nil) },
                                           onDiagnose: { [weak self] in self?.runAudioDiagnosis(nil) }))
             window.center()
+            window.setFrameAutosaveName("aula.classWindow")     // 记住位置和大小
             classWindow = window
         }
         classWindow?.makeKeyAndOrderFront(nil)
@@ -1006,6 +1011,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                                                      modelStore: modelStore,
                                                                      providerStore: providerStore))
             window.center()
+            window.setFrameAutosaveName("aula.settingsWindow")
             settingsWindow = window
         }
         settingsWindow?.makeKeyAndOrderFront(nil)
@@ -1019,9 +1025,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                   backing: .buffered, defer: false)
             window.title = "转录库"
             window.isReleasedWhenClosed = false
-            window.contentView = NSHostingView(rootView: TranscriptLibraryView(model: libraryStore,
-                                                                              classStore: classStore))
+            window.minSize = NSSize(width: 760, height: 480)
+            window.contentView = NSHostingView(rootView: TranscriptLibraryView(
+                model: libraryStore, classStore: classStore,
+                onOpenClass: { [weak self] in self?.showClass(nil) }))
+            window.setContentSize(NSSize(width: 900, height: 600))
             window.center()
+            window.setFrameAutosaveName("aula.libraryWindow")
             libraryWindow = window
         }
         libraryWindow?.makeKeyAndOrderFront(nil)

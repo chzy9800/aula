@@ -682,8 +682,8 @@ struct SettingsView: View {
 
     private func hint(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 10.5))
-            .foregroundStyle(.tertiary)
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)    // tertiary 在浅色背景上几乎看不清
             .fixedSize(horizontal: false, vertical: true)
     }
 

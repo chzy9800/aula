@@ -14,6 +14,9 @@ final class CaptionPanel: NSObject, NSWindowDelegate {
     private weak var store: ClassStore?
     private let style: CaptionStyle
     private var statusDot: NSView!
+    /// 复用的文字框：草稿每秒逐字刷新 30 次，之前每次都删光重建一遍 NSTextField
+    private var fields: [NSTextField] = []
+    private var hovering = false
 
     private static let defaultSize = NSSize(width: 468, height: 156)
     private static let minSize = NSSize(width: 320, height: 96)
@@ -37,7 +40,7 @@ final class CaptionPanel: NSObject, NSWindowDelegate {
         panel.isReleasedWhenClosed = false
         panel.minSize = Self.minSize
 
-        let effect = NSVisualEffectView(frame: NSRect(origin: .zero, size: rect.size))
+        let effect = HoverEffectView(frame: NSRect(origin: .zero, size: rect.size))
         effect.material = .hudWindow
         effect.state = .active
         effect.blendingMode = .behindWindow
@@ -59,7 +62,7 @@ final class CaptionPanel: NSObject, NSWindowDelegate {
         effect.addSubview(handle)
 
         // 左上角状态点：录音中是青色，出错是橙色。比文字省地方，扫一眼就知道在不在录
-        statusDot = NSView(frame: NSRect(x: 10, y: rect.height - 14, width: 5, height: 5))
+        statusDot = NSView(frame: NSRect(x: 9, y: rect.height - 13, width: 5, height: 5))
         statusDot.wantsLayer = true
         statusDot.layer?.cornerRadius = 2.5
         statusDot.autoresizingMask = [.maxXMargin, .minYMargin]
@@ -68,11 +71,16 @@ final class CaptionPanel: NSObject, NSWindowDelegate {
         panel.contentView = effect
         super.init()
         panel.delegate = self
+        // 没在听课时浮窗变淡、不抢眼；鼠标移上去恢复清晰，方便看或拖
+        effect.onHover = { [weak self] inside in
+            self?.hovering = inside
+            self?.applyStyle(animated: true)
+        }
 
         NSLayoutConstraint.activate([
             stack.topAnchor.constraint(equalTo: effect.topAnchor, constant: 12),
-            stack.leadingAnchor.constraint(equalTo: effect.leadingAnchor, constant: 16),
-            stack.trailingAnchor.constraint(lessThanOrEqualTo: effect.trailingAnchor, constant: -16),
+            stack.leadingAnchor.constraint(equalTo: effect.leadingAnchor, constant: 22),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: effect.trailingAnchor, constant: -20),
             stack.bottomAnchor.constraint(lessThanOrEqualTo: effect.bottomAnchor, constant: -12),
         ])
 
@@ -97,7 +105,8 @@ final class CaptionPanel: NSObject, NSWindowDelegate {
             .receive(on: RunLoop.main)
             .sink { [weak self] phase in
                 guard let self else { return }
-                self.refreshStatusDot()
+                self.applyStyle(animated: true)
+                self.render()
                 if phase == .listening || phase == .starting {
                     self.show()
                 } else if phase == .failed {
@@ -121,22 +130,47 @@ final class CaptionPanel: NSObject, NSWindowDelegate {
             .store(in: &cancellables)
     }
 
-    private func applyStyle() {
-        panel.alphaValue = CGFloat(max(0.25, min(1, style.floatingOpacity)))
+    private func applyStyle(animated: Bool = false) {
+        let base = CGFloat(max(0.25, min(1, style.floatingOpacity)))
+        let active = store?.phase == .listening || store?.phase == .starting || store?.phase == .failed
+        let target = (active || hovering) ? base : base * 0.45
+        if animated && !Motion.reduced {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.25
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                panel.animator().alphaValue = target
+            }
+        } else {
+            panel.alphaValue = target
+        }
         refreshStatusDot()
     }
 
+    /// 左上角状态点：听课时红点呼吸（和主界面一致），出错橙色，空闲灰色
     private func refreshStatusDot() {
+        guard let layer = statusDot?.layer else { return }
+        let listening = store?.phase == .listening
         let color: NSColor
         switch store?.phase {
-        case .listening, .starting:
-            color = NSColor(srgbRed: 0.42, green: 0.76, blue: 0.78, alpha: 0.95)
-        case .failed:
-            color = NSColor.systemOrange.withAlphaComponent(0.9)
-        default:
-            color = NSColor.secondaryLabelColor.withAlphaComponent(0.5)
+        case .listening: color = .systemRed
+        case .starting, .failed: color = .systemOrange
+        default: color = NSColor.secondaryLabelColor.withAlphaComponent(0.5)
         }
-        statusDot?.layer?.backgroundColor = color.cgColor
+        layer.backgroundColor = color.cgColor
+        if listening && !Motion.reduced {
+            if layer.animation(forKey: "pulse") == nil {
+                let pulse = CABasicAnimation(keyPath: "opacity")
+                pulse.fromValue = 1
+                pulse.toValue = 0.35
+                pulse.duration = 0.8
+                pulse.autoreverses = true
+                pulse.repeatCount = .infinity
+                pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                layer.add(pulse, forKey: "pulse")
+            }
+        } else {
+            layer.removeAnimation(forKey: "pulse")
+        }
     }
 
     // MARK: - 显隐
@@ -145,10 +179,37 @@ final class CaptionPanel: NSObject, NSWindowDelegate {
 
     func show() {
         render()
+        guard !panel.isVisible else { return }
+        applyStyle()
+        let final = panel.alphaValue
+        if Motion.reduced {
+            panel.orderFrontRegardless()
+            return
+        }
+        panel.alphaValue = 0
         panel.orderFrontRegardless()
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.22
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1, 0.3, 1)
+            panel.animator().alphaValue = final
+        }
     }
 
-    func hide() { panel.orderOut(nil) }
+    func hide() {
+        guard panel.isVisible else { return }
+        if Motion.reduced {
+            panel.orderOut(nil)
+            return
+        }
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = 0.16
+            panel.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            guard let self else { return }
+            self.panel.orderOut(nil)
+            self.applyStyle()      // 恢复正常透明度，下次显示从这里淡入
+        })
+    }
 
     func toggle() { visible ? hide() : show() }
 
@@ -191,61 +252,81 @@ final class CaptionPanel: NSObject, NSWindowDelegate {
 
     // MARK: - 渲染
 
-    private func render() {
-        stack.views.forEach { stack.removeView($0) }
-        guard let store else { return }
+    /// 一行要显示什么：文字 + 角色
+    private struct Spec: Equatable {
+        enum Role { case target, source, draftTarget, draftSource, hint }
+        let text: String
+        let role: Role
+    }
 
+    private func render() {
+        guard let store else { return }
+        var specs: [Spec] = []
         let keep = max(1, min(6, style.floatingKeepLines))
         let tail = Array(store.lines.suffix(keep))
         if tail.isEmpty && store.displayDraft == nil {
-            let hint = store.phase == .failed && !store.lastError.isEmpty
-                ? store.lastError
-                : "✓ aula 已在菜单栏运行\n⌥⌘R 开始听课，双语字幕会浮在这里。"
-            stack.addArrangedSubview(label(hint, size: style.floatingSourceSize + 1, dim: true))
-            return
+            let hint: String
+            switch store.phase {
+            case .failed where !store.lastError.isEmpty: hint = store.lastError
+            case .listening, .starting: hint = "正在聆听…\n老师一开口，双语字幕就会出现在这里"
+            default: hint = "aula 在菜单栏待命\n⌥⌘R 开始听课，双语字幕会浮在这里"
+            }
+            specs.append(Spec(text: hint, role: .hint))
+        } else {
+            // 最新在上：课堂上眼睛盯着这里，最新的那句应该在视线落点上
+            if let draft = store.displayDraft {
+                if !draft.target.isEmpty { specs.append(Spec(text: draft.target, role: .draftTarget)) }
+                specs.append(Spec(text: draft.source, role: .draftSource))
+            }
+            for line in tail.reversed() {
+                if !line.target.isEmpty { specs.append(Spec(text: line.target, role: .target)) }
+                specs.append(Spec(text: line.source, role: .source))
+            }
         }
 
-        // 最新在上：课堂上眼睛盯着底部，最新的那句应该在视线落点上
-        if let draft = store.displayDraft {
-            if !draft.target.isEmpty {
-                stack.addArrangedSubview(label(draft.target, size: style.floatingTextSize,
-                                               dim: false, bold: true, italic: true))
-            }
-            stack.addArrangedSubview(label(draft.source, size: style.floatingSourceSize,
-                                           dim: true, italic: true))
+        // 复用已有文字框，只改内容；数量变了才增删
+        while fields.count < specs.count {
+            let field = NSTextField(wrappingLabelWithString: "")
+            field.maximumNumberOfLines = 3
+            field.lineBreakMode = .byTruncatingTail
+            fields.append(field)
+            stack.addArrangedSubview(field)
         }
-        for line in tail.reversed() {
-            if !line.target.isEmpty {
-                let text = line.streaming ? line.target + "▌" : line.target
-                stack.addArrangedSubview(label(text, size: style.floatingTextSize, dim: false, bold: true))
-            }
-            stack.addArrangedSubview(label(line.source, size: style.floatingSourceSize, dim: true))
+        while fields.count > specs.count {
+            let field = fields.removeLast()
+            stack.removeView(field)
+        }
+        for (field, spec) in zip(fields, specs) {
+            configure(field, spec)
         }
     }
 
-    private func label(_ text: String, size: CGFloat, dim: Bool,
-                       bold: Bool = false, italic: Bool = false) -> NSTextField {
-        let field = NSTextField(wrappingLabelWithString: text)
-        var font = NSFont.systemFont(ofSize: size, weight: bold ? .semibold : .regular)
-        if italic {
-            let descriptor = font.fontDescriptor.withSymbolicTraits(.italic)
-            font = NSFont(descriptor: descriptor, size: size) ?? font
+    private func configure(_ field: NSTextField, _ spec: Spec) {
+        let isTarget = spec.role == .target || spec.role == .draftTarget
+        let size = isTarget ? style.floatingTextSize
+            : (spec.role == .hint ? style.floatingSourceSize + 1 : style.floatingSourceSize)
+        let font = NSFont.systemFont(ofSize: size, weight: isTarget ? .semibold : .regular)
+        if field.font != font { field.font = font }
+        let hex = isTarget ? style.textHex : style.sourceHex
+        var color = NSColor(hex: hex) ?? (isTarget ? .labelColor : .secondaryLabelColor)
+        // 草稿（还在说的那句）压暗一点，定稿后变实
+        if spec.role == .draftTarget || spec.role == .draftSource {
+            color = color.withAlphaComponent(color.alphaComponent * 0.68)
         }
-        field.font = font
-        let hex = dim ? style.sourceHex : style.textHex
-        field.textColor = NSColor(hex: hex) ?? (dim ? .secondaryLabelColor : .labelColor)
-        field.alignment = style.alignment.ns
-        field.maximumNumberOfLines = 3
-        field.lineBreakMode = .byTruncatingTail
-        if style.outline && !dim {
-            // AppKit 有真描边（NSShadow 模拟更接近原版观感）
-            let shadow = NSShadow()
-            shadow.shadowColor = NSColor.black.withAlphaComponent(0.9)
-            shadow.shadowBlurRadius = 0
-            shadow.shadowOffset = NSSize(width: 0.6, height: -0.6)
-            field.shadow = shadow
+        if field.textColor != color { field.textColor = color }
+        if field.alignment != style.alignment.ns { field.alignment = style.alignment.ns }
+        if style.outline && isTarget {
+            if field.shadow == nil {
+                let shadow = NSShadow()
+                shadow.shadowColor = NSColor.black.withAlphaComponent(0.9)
+                shadow.shadowBlurRadius = 0
+                shadow.shadowOffset = NSSize(width: 0.6, height: -0.6)
+                field.shadow = shadow
+            }
+        } else if field.shadow != nil {
+            field.shadow = nil
         }
-        return field
+        if field.stringValue != spec.text { field.stringValue = spec.text }
     }
 
     /// 导出自检用：把浮窗当前内容渲染成 PNG
@@ -263,7 +344,24 @@ final class CaptionPanel: NSObject, NSWindowDelegate {
 /// 右下角缩放手柄
 private final class ResizeHandle: NSView {
     override func resetCursorRects() {
-        addCursorRect(bounds, cursor: .crosshair)
+        if #available(macOS 15.0, *) {
+            addCursorRect(bounds, cursor: .frameResize(position: .bottomRight, directions: .all))
+        } else {
+            addCursorRect(bounds, cursor: .crosshair)
+        }
+    }
+
+    /// 两道细斜线，告诉人"这里能拖"
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.secondaryLabelColor.withAlphaComponent(0.45).setStroke()
+        for inset in [5.0, 9.0] {
+            let path = NSBezierPath()
+            path.lineWidth = 1.2
+            path.lineCapStyle = .round
+            path.move(to: NSPoint(x: bounds.maxX - inset, y: 4))
+            path.line(to: NSPoint(x: bounds.maxX - 4, y: inset))
+            path.stroke()
+        }
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -275,4 +373,23 @@ private final class ResizeHandle: NSView {
         frame.origin.y -= event.deltaY
         window.setFrame(frame, display: true)
     }
+}
+
+/// 能感知鼠标进出的毛玻璃底：用来在空闲时"鼠标移上去就变清晰"
+private final class HoverEffectView: NSVisualEffectView {
+    var onHover: ((Bool) -> Void)?
+    private var area: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let area { removeTrackingArea(area) }
+        let next = NSTrackingArea(rect: bounds,
+                                  options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(next)
+        area = next
+    }
+
+    override func mouseEntered(with event: NSEvent) { onHover?(true) }
+    override func mouseExited(with event: NSEvent) { onHover?(false) }
 }
