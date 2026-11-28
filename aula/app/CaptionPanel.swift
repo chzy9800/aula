@@ -89,7 +89,7 @@ final class CaptionPanel: NSObject, NSWindowDelegate {
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.render() }
             .store(in: &cancellables)
-        store.$draft
+        store.$displayDraft
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.render() }
             .store(in: &cancellables)
@@ -197,7 +197,7 @@ final class CaptionPanel: NSObject, NSWindowDelegate {
 
         let keep = max(1, min(6, style.floatingKeepLines))
         let tail = Array(store.lines.suffix(keep))
-        if tail.isEmpty && store.draft == nil {
+        if tail.isEmpty && store.displayDraft == nil {
             let hint = store.phase == .failed && !store.lastError.isEmpty
                 ? store.lastError
                 : "✓ aula 已在菜单栏运行\n⌥⌘R 开始听课，双语字幕会浮在这里。"
@@ -206,7 +206,7 @@ final class CaptionPanel: NSObject, NSWindowDelegate {
         }
 
         // 最新在上：课堂上眼睛盯着底部，最新的那句应该在视线落点上
-        if let draft = store.draft {
+        if let draft = store.displayDraft {
             if !draft.target.isEmpty {
                 stack.addArrangedSubview(label(draft.target, size: style.floatingTextSize,
                                                dim: false, bold: true, italic: true))

@@ -305,8 +305,10 @@ struct ClassView: View {
         var hasher = Hasher()
         hasher.combine(store.lines.count)
         hasher.combine(store.lines.last?.target)
-        hasher.combine(store.draft?.source)
-        hasher.combine(store.draft?.target)
+        // 草稿每秒逐字刷新 30 次，不能每次都触发滚动（会抖）：按"大约多了一行"分桶
+        hasher.combine(store.displayDraft == nil)
+        hasher.combine((store.displayDraft?.source.count ?? 0) / 40)
+        hasher.combine((store.displayDraft?.target.count ?? 0) / 18)
         return hasher.finalize()
     }
 
@@ -314,14 +316,14 @@ struct ClassView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 16) {
-                    if store.lines.isEmpty && store.draft == nil {
+                    if store.lines.isEmpty && store.displayDraft == nil {
                         emptyState
                     }
                     ForEach(store.lines) { line in
                         row(line)
                             .id(line.id)
                     }
-                    if let draft = store.draft {
+                    if let draft = store.displayDraft {
                         draftRow(draft)
                             .id(-1)
                     }

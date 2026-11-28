@@ -73,7 +73,12 @@ final class ClassStore: ObservableObject {
     /// 服务端配置的转写 provider，就绪后立刻可显示（不必等 WebSocket）
     @Published private(set) var healthAsr = ""
     @Published private(set) var lines: [Line] = []
-    @Published private(set) var draft: Line?
+    /// 草稿的"真值"：识别器/翻译给到哪就是哪（约 1 秒跳一次，一次蹦好几个词）。
+    @Published private(set) var draft: Line? { didSet { kickSmoother() } }
+    /// 界面上显示的草稿：从当前显示的文字逐字追向 `draft`（约 0.4 秒追平），
+    /// 让字幕像打字一样连续流出，而不是一秒一跳。主界面和悬浮字幕都看这个。
+    @Published private(set) var displayDraft: Line?
+    private var smoothTimer: Timer?
     /// 主界面是否跟随最新一句自动滚动（用户往上翻就暂停）。放这里而不是视图 @State，原因同下。
     @Published var followLatest = true
     @Published private(set) var statusText = "未开始"
@@ -119,12 +124,12 @@ final class ClassStore: ObservableObject {
     /// V2 草稿按句切分：一句说完就定稿翻译，不等停顿
     private var sentenceStreamer = SentenceStreamer()
     /// 草稿译文节流：最多每 0.5s 翻一次正在说的那半句
-    private var lastDraftTranslateAt = Date.distantPast
-    private var draftTranslateWork: DispatchWorkItem?
-    /// 当前草稿译文对应的原文词数（只增不改用）
-    private var draftTranslatedWords = 0
-    /// 当前草稿上显示的译文对应的词数（防止慢回来的旧结果覆盖新结果）
-    private var draftShownWords = 0
+    /// 草稿分段翻译状态：已冻结的词数、当前句的代号（换句作废旧结果）、按序拼接
+    private var chunkFrozenWords = 0
+    private var chunkGeneration = 0
+    private var chunkIssued = 0
+    private var chunkNextToAppend = 0
+    private var chunkResults: [Int: String] = [:]
     /// 段落静音阈值可调，所以 VAD 要能按当前设置重建
     private var vad: VadSegmenter
     private let engine = AVAudioEngine()
@@ -424,66 +429,137 @@ final class ClassStore: ObservableObject {
             appleSpeechV2.onFinal = { [weak self] text in
                 guard let self else { return }
                 for sentence in self.sentenceStreamer.finish(final: text) { self.commitAppleLine(sentence, placeholder: self.draftPlaceholder(for: sentence)) }
+                self.resetDraftChunks()
                 self.draft = nil
             }
             appleSpeechV2.onError = failure
         }
     }
 
-    /// 正在说的半句：上屏原文，并补一个**只增不改**的草稿译文。
+    /// 正在说的半句：上屏原文，并**分段追加**翻译。
     ///
-    /// 之前每 0.5s 把整个半句重翻一遍：句尾那几个词识别器还在改，中文语序也跟着重排，
-    /// 草稿译文一直在跳。现在只翻"稳定前缀"——到最后一个逗号/分号为止，
-    /// 没有逗号就去掉最后 3 个还在变的词；而且前缀至少长了 3 个词才重翻。
+    /// 整句反复重翻（哪怕节流）会让译文"一遍一遍从头闪"——用户明确不要。
+    /// 现在把半句切成小段：遇到逗号/分号，或攒够 7 个词（留最后 2 个还在变的词不动），
+    /// 这一段就冻结并单独翻译，译文**接在后面**。已经显示的译文永远不改；
+    /// 整句说完定稿时再换成一次完整的整句译文（每句只换这一次）。
     private func showDraft(_ tail: String) {
-        draftTranslateWork?.cancel()
-        guard !tail.isEmpty else { draft = nil; return }
+        // 识别器偶尔把句末问号单独吐出来，只剩标点的草稿不显示
+        guard tail.contains(where: { $0.isLetter || $0.isNumber }) else { draft = nil; return }
         var previous = ""
         if let old = draft, Self.sameSentence(old.source, tail) {
-            previous = old.target       // 同一句：留着已有译文（可能还在路上，别重置计数）
+            previous = old.target
         } else {
-            draftTranslatedWords = 0
-            draftShownWords = 0
+            resetDraftChunks()
         }
         draft = Line(id: draftKey, source: tail, target: previous,
                      refined: false, latencyMs: 0, at: Date(), streaming: true)
         guard settings.translationEngine == .apple, settings.outputMode != .sourceOnly,
               #available(macOS 15.0, *), appleTranslator.supportsDraft else { return }
         let words = SentenceStreamer.words(tail)
-        let stable = Self.stablePrefixCount(words)
-        // 按"已发出"的词数判断：之前按"已返回"判断，上一条还在路上时又发一条，0.3s 内连变两次
-        guard stable >= 4, stable >= draftTranslatedWords + 3 else { return }
-        draftTranslatedWords = stable
-        let prefix = words[..<stable].joined(separator: " ")
-        let wait = 0.6 - Date().timeIntervalSince(lastDraftTranslateAt)
-        let work = DispatchWorkItem { [weak self] in self?.translateDraftNow(prefix, words: stable) }
-        draftTranslateWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, wait), execute: work)
-    }
-
-    /// 草稿里"不会再变"的词数：最后一个子句标点为止；没有就去掉末尾 3 个词
-    static func stablePrefixCount(_ words: [String]) -> Int {
-        if let index = words.dropLast().lastIndex(where: { word in
-            guard let last = word.last else { return false }
-            return ",;:".contains(last)
-        }) {
-            return index + 1
+        while let end = Self.nextChunkEnd(words, from: chunkFrozenWords) {
+            let chunk = words[chunkFrozenWords..<end].joined(separator: " ")
+            chunkFrozenWords = end
+            translateChunk(chunk)
         }
-        return max(0, words.count - 3)
     }
 
-    private func translateDraftNow(_ prefix: String, words: Int) {
+    /// 下一段冻结到哪个词：最近的子句标点（不能是最后一个词），否则攒够 7 个词时留 2 个不动
+    static func nextChunkEnd(_ words: [String], from start: Int) -> Int? {
+        guard words.count > start else { return nil }
+        let pending = words.count - start
+        if pending >= 2 {
+            for index in start..<(words.count - 1) {
+                if let last = words[index].last, ",;:".contains(last), index + 1 - start >= 2 {
+                    return index + 1
+                }
+            }
+        }
+        if pending >= 9 { return words.count - 2 }
+        return nil
+    }
+
+    private func resetDraftChunks() {
+        chunkFrozenWords = 0
+        chunkGeneration += 1
+        chunkResults = [:]
+        chunkNextToAppend = 0
+        chunkIssued = 0
+    }
+
+    private func translateChunk(_ chunk: String) {
         guard #available(macOS 15.0, *) else { return }
-        lastDraftTranslateAt = Date()
-        appleTranslator.translateDraft(prefix) { [weak self] translated in
-            guard let self, let translated, var current = self.draft else { return }
-            guard Self.sameSentence(prefix, current.source) else { return }   // 已经换句，作废
-            guard words >= self.draftShownWords else { return }               // 只增不改
-            self.draftShownWords = words
-            AppLog.write("draft: \(words)词「\(String(prefix.suffix(24)))」→「\(String(translated.suffix(20)))」")
-            current.target = translated
-            self.draft = current
+        let generation = chunkGeneration
+        let index = chunkIssued
+        chunkIssued += 1
+        appleTranslator.translateChunk(chunk) { [weak self] translated in
+            guard let self, generation == self.chunkGeneration else { return }   // 已换句
+            self.chunkResults[index] = Self.cleanChunk(translated ?? "")
+            // 按顺序接：前一段没回来，后一段先等着
+            while let piece = self.chunkResults[self.chunkNextToAppend] {
+                self.chunkResults[self.chunkNextToAppend] = nil
+                self.chunkNextToAppend += 1
+                guard var current = self.draft, !piece.isEmpty else { continue }
+                current.target += piece
+                AppLog.write("chunk: +「\(piece)」")
+                self.draft = current
+            }
         }
+    }
+
+    /// 片段译文去掉句号（半句还没说完），保留逗号
+    static func cleanChunk(_ text: String) -> String {
+        var out = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        while let last = out.last, "。.!！?？".contains(last) { out.removeLast() }
+        return out
+    }
+
+    // MARK: - 逐字平滑
+
+    private func kickSmoother() {
+        guard draft != nil else {
+            smoothTimer?.invalidate()
+            smoothTimer = nil
+            displayDraft = nil
+            return
+        }
+        guard smoothTimer == nil else { return }
+        let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+            self?.smoothTick()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        smoothTimer = timer
+    }
+
+    private func smoothTick() {
+        guard let truth = draft else { kickSmoother(); return }
+        var shownSource = displayDraft?.source ?? ""
+        var shownTarget = displayDraft?.target ?? ""
+        // 换到下一句了：从头逐字打（同一句里的改动才就地替换）
+        if !shownSource.isEmpty, !Self.sameSentence(shownSource, truth.source) {
+            shownSource = ""
+            shownTarget = ""
+        }
+        let source = Self.approach(shownSource, truth.source)
+        let target = Self.approach(shownTarget, truth.target)
+        if let current = displayDraft, source == current.source, target == current.target {
+            smoothTimer?.invalidate()       // 已追平，停表；draft 再变会重新启动
+            smoothTimer = nil
+            return
+        }
+        displayDraft = Line(id: draftKey, source: source, target: target,
+                            refined: false, latencyMs: 0, at: truth.at, streaming: true)
+    }
+
+    /// 从当前显示的文字向目标走一步。
+    /// 目标改了前面的字（重翻换了说法、识别器改词）时**就地替换**到当前显示长度，
+    /// 不缩回去重打——缩回重打看着像整句闪了一下（实测「孩子们」→「伙计们」时译文缩成「好的，」再打一遍）。
+    /// 然后补剩余部分的 1/12（至少 1 个字）：越落后走得越快，约 0.4 秒追平。
+    static func approach(_ shown: String, _ target: String) -> String {
+        let keep = min(shown.count, target.count)
+        let remaining = target.count - keep
+        guard remaining > 0 else { return String(target.prefix(keep)) }
+        let step = max(1, Int((Double(remaining) / 12.0).rounded(.up)))
+        return String(target.prefix(keep + step))
     }
 
     /// 两条草稿是不是同一句：前 12 个字符一致
@@ -497,9 +573,9 @@ final class ClassStore: ObservableObject {
     /// 不再出现"草稿消失 → 空白「…」→ 译文"的闪一下。
     private func draftPlaceholder(for sentence: String) -> String {
         guard let draft, !draft.target.isEmpty, Self.sameSentence(draft.source, sentence) else { return "" }
-        draftTranslatedWords = 0
-        draftShownWords = 0
-        return draft.target
+        let placeholder = draft.target.trimmingCharacters(in: .whitespaces)
+        resetDraftChunks()
+        return placeholder
     }
 
     private func commitAppleLine(_ text: String, placeholder: String = "") {
@@ -682,7 +758,7 @@ final class ClassStore: ObservableObject {
     }
 
     private func teardownCapture() {
-        draftTranslateWork?.cancel()
+        resetDraftChunks()
         stopApple()
         if #available(macOS 15.0, *) {
             appleTranslator.deactivate()

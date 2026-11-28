@@ -109,6 +109,7 @@ final class AppleTranslator: ObservableObject {
         finalSession = nil
         draftSession = nil
         finalChain = nil
+        chunkChain = nil
         draftQueued = nil
         draftBusy = false
         pending.removeAll()
@@ -160,6 +161,20 @@ final class AppleTranslator: ObservableObject {
                     self.translateDraft(next.text, completion: next.completion)
                 }
             }
+        }
+    }
+
+    /// 草稿分段翻译：在草稿会话上**按顺序**逐段翻（串行链），不丢、不覆盖。
+    private var chunkChain: Task<Void, Never>?
+
+    func translateChunk(_ text: String, completion: @escaping (String?) -> Void) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let draftSession else { completion(nil); return }
+        let previous = chunkChain
+        chunkChain = Task {
+            await previous?.value
+            let translated = try? await draftSession.translate(trimmed).targetText
+            await MainActor.run { completion(translated) }
         }
     }
 
