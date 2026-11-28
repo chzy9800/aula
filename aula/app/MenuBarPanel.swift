@@ -99,7 +99,7 @@ struct MenuBarPanelView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            Text(store.languagePair + " · " + store.sourceKind.shortLabel)
+            Text(store.languageLabel + " · " + store.sourceKind.shortLabel)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
 

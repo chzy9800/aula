@@ -555,15 +555,27 @@ final class AppleLiveProbe {
 
     private func stamp() -> String { String(format: "%6.2fs", Date().timeIntervalSince(started)) }
 
-    func run(_ path: String) {
+    /// 连放多段 wav（段间 1.5 秒静音）。环境变量 AULA_PROBE_LANGS=es-ES,en-US 指定候选语言（自动识别）。
+    func run(_ paths: [String]) {
         setbuf(stdout, nil)
-        guard let file = try? AVAudioFile(forReading: URL(fileURLWithPath: path),
-                                          commonFormat: .pcmFormatInt16, interleaved: true),
-              file.processingFormat.sampleRate == 16000, file.processingFormat.channelCount == 1 else {
-            print("需要 16k 单声道 wav: \(path)")
-            exit(1)
+        var samples: [Int16] = []
+        for path in paths {
+            guard let file = try? AVAudioFile(forReading: URL(fileURLWithPath: path),
+                                              commonFormat: .pcmFormatInt16, interleaved: true),
+                  file.processingFormat.sampleRate == 16000, file.processingFormat.channelCount == 1,
+                  let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat,
+                                                frameCapacity: AVAudioFrameCount(file.length)),
+                  (try? file.read(into: buffer)) != nil else {
+                print("需要 16k 单声道 wav: \(path)")
+                exit(1)
+            }
+            samples += Array(UnsafeBufferPointer(start: buffer.int16ChannelData![0], count: Int(buffer.frameLength)))
+            samples += [Int16](repeating: 0, count: 24000)
         }
-        translator.activate(source: "es", target: "zh-Hans")
+        let ids = (ProcessInfo.processInfo.environment["AULA_PROBE_LANGS"] ?? "es-ES").split(separator: ",").map(String.init)
+        let languages = ids.compactMap(SpokenLanguage.find)
+        print("候选语言: \(languages.map(\.name).joined(separator: "/"))")
+        translator.activate(source: languages[0].translationCode, target: "zh-Hans")
         speech.onPartial = { [weak self] text in
             guard let self else { return }
             let result = self.streamer.update(volatile: text)
@@ -573,41 +585,52 @@ final class AppleLiveProbe {
             guard let self else { return }
             self.streamer.finish(final: text).forEach(self.commit)
         }
+        speech.onLanguageChange = { [weak self] language, pending in
+            guard let self else { return }
+            print("\(self.stamp()) ★ 语言切换 → \(language.name)")
+            self.streamer.prime(shown: self.recentShown.suffix(3).joined(separator: " "), in: pending)
+            self.translator.activate(source: language.translationCode, target: "zh-Hans")
+        }
         speech.onError = { message in print("ERROR \(message)") }
-        if let failure = speech.start(locale: "es-ES") { print("启动失败 \(failure)"); exit(1) }
+        if let failure = speech.start(languages: languages) { print("启动失败 \(failure)"); exit(1) }
 
-        // 等识别器拿到格式再开始喂
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
             self.started = Date()
-            let chunk = AVAudioFrameCount(1600)
+            var offset = 0
             Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { timer in
-                let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: chunk)!
-                var samples: [Int16] = []
-                if (try? file.read(into: buffer, frameCount: chunk)) != nil, buffer.frameLength > 0 {
-                    samples = Array(UnsafeBufferPointer(start: buffer.int16ChannelData![0], count: Int(buffer.frameLength)))
-                } else {
-                    samples = [Int16](repeating: 0, count: Int(chunk))   // 末尾补 2 秒静音
-                    if !self.feedDone {
-                        self.feedDone = true
-                        print("\(self.stamp()) —— 音频放完 ——")
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
-                            timer.invalidate()
-                            self.speech.stop()
-                            print("共 \(self.commits) 句，译出 \(self.translated) 句")
-                            print(self.commits > 0 && self.translated == self.commits ? "PROBE OK" : "PROBE FAIL")
-                            exit(self.commits > 0 && self.translated == self.commits ? 0 : 1)
-                        }
+                let end = min(offset + 1600, samples.count)
+                if offset < samples.count {
+                    self.speech.feed(int16: Array(samples[offset..<end]))
+                    offset = end
+                    return
+                }
+                self.speech.feed(int16: [Int16](repeating: 0, count: 1600))
+                if !self.feedDone {
+                    self.feedDone = true
+                    print("\(self.stamp()) —— 音频放完 ——")
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+                        timer.invalidate()
+                        self.speech.stop()
+                        print("共 \(self.commits) 句，译出 \(self.translated) 句")
+                        print(self.commits > 0 && self.translated == self.commits ? "PROBE OK" : "PROBE FAIL")
+                        exit(self.commits > 0 && self.translated == self.commits ? 0 : 1)
                     }
                 }
-                self.speech.feed(int16: samples)
             }
         }
     }
 
+    private var recentShown: [String] = []
+
     private func commit(_ sentence: String) {
+        recentShown.append(sentence)
         commits += 1
         let index = commits
         print("\(stamp()) 原文#\(index) \(sentence)")
+        if speech.languages.indices.contains(speech.active), speech.languages[speech.active].isTarget {
+            translated += 1          // 讲的就是中文：和 aula 一样不翻译
+            return
+        }
         translator.translate(sentence) { [weak self] result in
             guard let self else { return }
             if result != nil { self.translated += 1 }
@@ -749,6 +772,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let sidecar = Sidecar()
     private var statusWindow: StatusWindowController?
     private var classWindow: NSWindow?
+    private var classToolbar: ClassToolbar?
     private var settingsWindow: NSWindow?
     private var libraryWindow: NSWindow?
     private let settings = AppSettings()
@@ -787,9 +811,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             exit(runAppleAssetsProbe())
         }
         if let index = launchArgs.firstIndex(of: "--probe-apple-live") {
-            let path = launchArgs.count > index + 1 ? launchArgs[index + 1] : ""
+            let paths = launchArgs[(index + 1)...].filter { $0.hasSuffix(".wav") }
             if #available(macOS 26.0, *) {
-                AppleLiveProbe.shared.run(path)
+                AppleLiveProbe.shared.run(Array(paths))
                 return
             }
             exit(1)
@@ -969,21 +993,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if classWindow == nil {
             let window = NSWindow(
                 contentRect: NSRect(x: 0, y: 0, width: 820, height: 600),
-                styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                styleMask: [.titled, .closable, .miniaturizable, .resizable],
                 backing: .buffered,
                 defer: false
             )
             window.title = "aula · 上课"
             window.isReleasedWhenClosed = false
-            // 标题栏与 SwiftUI 工具条合成一行：透明标题栏 + 空的统一样式工具栏
-            //（工具栏把标题栏撑到 52pt，红绿灯垂直居中），标题文字隐藏
-            window.titlebarAppearsTransparent = true
+            // 状态、语言、引擎、翻译放进系统原生工具栏，和红绿灯同一行。
+            // 不能把普通 SwiftUI 控件画进标题栏区域：标题栏会截走点击，菜单点了没反应
+            //（上一版就是这样）。工具栏项能正常点，外观也是系统的。
             window.titleVisibility = .hidden
-            let toolbar = NSToolbar(identifier: "aula.class")
-            toolbar.showsBaselineSeparator = false
-            window.toolbar = toolbar
+            let toolbar = ClassToolbar(store: classStore, settings: settings, providerStore: providerStore)
+            classToolbar = toolbar
+            window.toolbar = toolbar.toolbar
             window.toolbarStyle = .unified
-            window.isMovableByWindowBackground = true
             window.minSize = NSSize(width: 760, height: 540)
             window.contentView = NSHostingView(rootView: ClassView(store: classStore, style: captionStyle, settings: settings, providerStore: providerStore,
                                           onOpenSettings: { [weak self] in self?.showSettings(nil) },

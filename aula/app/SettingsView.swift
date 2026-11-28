@@ -211,6 +211,27 @@ struct SettingsView: View {
                 hint(settings.whisperModel.note)
                 hint("改完要「重启服务」才生效。")
             }
+            if settings.engineKind == .apple {
+                settingRow("自动识别语言") {
+                    Toggle("", isOn: $settings.autoDetectLanguage).labelsHidden()
+                }
+                if settings.autoDetectLanguage {
+                    hint("同时听 \(settings.listeningLanguages.map(\.name).joined(separator: "、"))，"
+                         + "按讲话内容自动切换（换语言后约 4 秒跟上），译文也跟着换。"
+                         + "候选语言在上课窗口顶部的语言菜单里勾选，最多 \(SpokenLanguage.maxCandidates) 种，越少越准。")
+                } else {
+                    settingRow("识别语言") {
+                        Picker("", selection: $settings.fixedLanguage) {
+                            ForEach(SpokenLanguage.all) { language in
+                                Text(language.name).tag(language.id)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 160)
+                    }
+                    hint("只听这一种语言。讲中文时只显示原文，不翻译。")
+                }
+            }
             divider
             // 模型与语言包状态：**不随引擎选择隐藏**——用户切到 Apple 后
             // 也需要知道 whisper 模型下没下、Apple 语言包缺不缺。

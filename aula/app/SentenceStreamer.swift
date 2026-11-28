@@ -67,6 +67,27 @@ struct SentenceStreamer {
         return Self.split(rest).compactMap(Self.clean)
     }
 
+    /// 换识别器（语言切换）时用：新识别器的草稿 `text` 里，前面一段可能已经由旧识别器
+    /// 上过屏（`shown`）。在 `text` 里找到 `shown` 结尾那几个词的位置，从那之后开始算，
+    /// 避免同一句出现两次。两个识别器的拼写会有出入，所以依次试最后 3/2/1 个词。
+    mutating func prime(shown: String, in text: String) {
+        reset()
+        let shownWords = Self.words(shown).map(Self.normalize).filter { !$0.isEmpty }
+        let words = Self.words(text).map(Self.normalize)
+        guard !shownWords.isEmpty, !words.isEmpty else { return }
+        for length in stride(from: min(3, shownWords.count), through: 1, by: -1) {
+            let tail = Array(shownWords.suffix(length))
+            if length == 1, tail[0].count < 4 { break }          // 单个短词太容易误配
+            guard words.count >= length else { continue }
+            for end in stride(from: words.count, through: length, by: -1)
+            where Array(words[(end - length)..<end]) == tail {
+                committedWords = end
+                anchor = tail
+                return
+            }
+        }
+    }
+
     mutating func reset() {
         committedWords = 0
         anchor = []
@@ -96,12 +117,17 @@ struct SentenceStreamer {
     // MARK: - 工具
 
     static func words(_ text: String) -> [String] {
-        text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        // 中日韩不用空格：句末标点后补一个空格，让它们也能按句切
+        var spaced = text
+        for mark in ["。", "！", "？"] where spaced.contains(mark) {
+            spaced = spaced.replacingOccurrences(of: mark, with: mark + " ")
+        }
+        return spaced.split(whereSeparator: { $0.isWhitespace }).map(String.init)
     }
 
     static func endsSentence(_ word: String) -> Bool {
         guard let last = word.last else { return false }
-        return ".?!…".contains(last)
+        return ".?!…。！？".contains(last)
     }
 
     /// 按句末标点切；最后一组可能没有标点（就是尾巴）
@@ -131,7 +157,7 @@ struct SentenceStreamer {
     /// 去掉开头残留的标点（新一段常以 ". Ante" 开头），全是标点的丢掉
     static func clean(_ words: [String]) -> String? {
         var text = words.joined(separator: " ")
-        while let first = text.first, ".,;:?!… ".contains(first) {
+        while let first = text.first, ".,;:?!… 。，".contains(first) {
             text.removeFirst()
         }
         guard text.contains(where: { $0.isLetter || $0.isNumber }) else { return nil }

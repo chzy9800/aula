@@ -95,6 +95,21 @@ final class ClassStore: ObservableObject {
     @Published private(set) var sessionTitle = ""
     @Published private(set) var asrLabel = ""
 
+    /// 正在听的语言（自动识别时随讲话切换）
+    @Published private(set) var spokenLanguage: SpokenLanguage = .spanish
+    /// 这次听课是不是在自动识别语言
+    @Published private(set) var autoDetecting = false
+
+    /// 工具条上的语言对：Apple 引擎显示当前语言（自动识别时前面加「自动」）
+    var languageLabel: String {
+        guard settings.engineKind == .apple else { return languagePair }
+        let source = phase == .listening || phase == .starting
+            ? spokenLanguage
+            : settings.listeningLanguages.first ?? .spanish
+        let pair = source.isTarget ? "中文（不翻译）" : "\(source.name) → 中文"
+        return settings.autoDetectLanguage ? "自动 · " + pair : pair
+    }
+
     /// 界面上显示的识别引擎名：Apple 引擎不走 whisper，别显示服务端的 whisper 型号
     var engineLabel: String {
         if settings.engineKind == .apple { return "Apple 语音" }
@@ -376,13 +391,24 @@ final class ClassStore: ObservableObject {
         sentenceStreamer.reset()
         bindAppleCallbacks()
         if #available(macOS 26.0, *), useAppleV2 {
-            if let failure = appleSpeechV2.start(locale: "es-ES") {
+            // 上次听到的语言排第一：开头几秒还没判出来时，先按它显示
+            var languages = settings.listeningLanguages
+            if let last = UserDefaults.standard.string(forKey: "aula.lastSpokenLanguage"),
+               let index = languages.firstIndex(where: { $0.id == last }), index > 0 {
+                languages.insert(languages.remove(at: index), at: 0)
+            }
+            spokenLanguage = languages[0]
+            autoDetecting = languages.count > 1
+            appleSpeechV2.onLanguageChange = { [weak self] language, pending in
+                self?.languageChanged(to: language, pending: pending)
+            }
+            if let failure = appleSpeechV2.start(languages: languages) {
                 setPhase(.failed, failure)
                 return
             }
             ensureAppleSession()
-            if settings.translationEngine == .apple {
-                appleTranslator.activate(source: "es", target: "zh-Hans")
+            if settings.translationEngine == .apple, !spokenLanguage.isTarget {
+                appleTranslator.activate(source: spokenLanguage.translationCode, target: "zh-Hans")
             }
             startedAt = Date()
             startTimer()
@@ -472,6 +498,7 @@ final class ClassStore: ObservableObject {
         draft = Line(id: draftKey, source: tail, target: previous,
                      refined: false, latencyMs: 0, at: Date(), streaming: true)
         guard settings.translationEngine == .apple, settings.outputMode != .sourceOnly,
+              !spokenLanguage.isTarget, !spokenLanguage.isCJK,
               #available(macOS 15.0, *), appleTranslator.supportsDraft else { return }
         let words = SentenceStreamer.words(tail)
         while let end = Self.nextChunkEnd(words, from: chunkFrozenWords) {
@@ -613,6 +640,21 @@ final class ClassStore: ObservableObject {
         return n > 0 && a.prefix(n) == b.prefix(n)
     }
 
+    /// 自动识别判出换了语言：清掉旧语言的半句，翻译改用新语言
+    private func languageChanged(to language: SpokenLanguage, pending: String) {
+        AppLog.write("language: 现在是\(language.name)")
+        spokenLanguage = language
+        UserDefaults.standard.set(language.id, forKey: "aula.lastSpokenLanguage")
+        draft = nil
+        // 新识别器的草稿里，前面一段可能已经上过屏：对齐后跳过，不重复出句
+        let recent = lines.suffix(3).map(\.source).joined(separator: " ")
+        sentenceStreamer.prime(shown: recent, in: pending)
+        resetDraftChunks()
+        if settings.translationEngine == .apple, !language.isTarget, #available(macOS 15.0, *) {
+            appleTranslator.activate(source: language.translationCode, target: "zh-Hans")
+        }
+    }
+
     /// Apple 识别出的一句：先上屏原文，再异步补译文
     /// 刚说完的这句如果正是草稿那句，先把草稿译文挂上去，等正式译文（约 0.3s）替换——
     /// 不再出现"草稿消失 → 空白「…」→ 译文"的闪一下。
@@ -627,10 +669,17 @@ final class ClassStore: ObservableObject {
         guard !text.isEmpty else { return }
         appleSeq += 1
         let seq = appleSeq
+        let sid = appleSessionId
+        // 讲的就是中文：不用翻译，整句直接作为"译文"那一行显示
+        if spokenLanguage.isTarget {
+            lines.append(Line(id: seq, source: "", target: text,
+                              refined: false, latencyMs: 0, at: Date(), streaming: false))
+            persistLine(seq: seq, source: text, target: text, sid: sid)
+            return
+        }
         if !placeholder.isEmpty { AppLog.write("commit: #\(seq) 先挂草稿译文「\(String(placeholder.suffix(20)))」") }
         lines.append(Line(id: seq, source: text, target: placeholder,
                           refined: false, latencyMs: 0, at: Date(), streaming: true))
-        let sid = appleSessionId
 
         // 本地翻译：无网络、无额度，延迟最低（AirTranslate 的做法）
         if settings.translationEngine == .apple, #available(macOS 15.0, *) {

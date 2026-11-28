@@ -32,15 +32,8 @@ struct ClassView: View {
     var onToggleCaptions: () -> Void = {}
     var onDiagnose: () -> Void = {}
 
-    /// 标题栏与工具条合成一行：窗口用透明标题栏 + 空 NSToolbar（统一高度 52pt），
-    /// 红绿灯垂直居中，工具条内容从红绿灯右边开始。
-    static let titlebarHeight: CGFloat = 52
-    static let trafficLightInset: CGFloat = 90
-
     var body: some View {
         VStack(spacing: 0) {
-            toolbar
-            Divider().opacity(0.18)
             ZStack(alignment: .bottom) {
                 transcript
                 controlBar
@@ -50,7 +43,6 @@ struct ClassView: View {
         }
         .frame(minWidth: 760, minHeight: 540)
         .background(background)
-        .ignoresSafeArea(.container, edges: .top)
         .background { translationHook }
         .sheet(isPresented: $store.showDigestSheet) {
             DigestSheet(store: store)
@@ -64,122 +56,6 @@ struct ClassView: View {
         if #available(macOS 15.0, *) {
             TranslationHook(translator: AppleTranslator.shared)
         }
-    }
-
-    // MARK: - 工具条（在标题栏里）
-
-    private var toolbar: some View {
-        HStack(spacing: 12) {
-            HStack(spacing: 7) {
-                StatusDot(color: store.phase.color(serviceReady: store.serviceReady),
-                          live: store.phase == .listening)
-                Text(store.phase.label(serviceReady: store.serviceReady))
-                    .font(.system(size: 12, weight: .medium))
-                    .crossfadeText(store.phase.label(serviceReady: store.serviceReady))
-                if store.phase == .listening {
-                    Text(store.elapsedLabel)
-                        .font(.system(size: 12, weight: .medium).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .transition(.opacity)
-                }
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 5)
-            .background(Capsule(style: .continuous).fill(Color.primary.opacity(0.055)))
-            .animation(Motion.snappy, value: store.phase == .listening)
-
-            Text(store.languagePair)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.secondary)
-
-            Spacer(minLength: 8)
-
-            HStack(spacing: 5) {
-                Image(systemName: "waveform").font(.system(size: 10, weight: .medium))
-                Text(store.engineLabel).font(.system(size: 11.5, weight: .medium))
-            }
-            .foregroundStyle(Theme.teal)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(Capsule(style: .continuous).fill(Theme.teal.opacity(0.12)))
-            .help("识别引擎（在设置 → 转写里切换）")
-
-            translationMenu
-        }
-        .padding(.leading, Self.trafficLightInset)
-        .padding(.trailing, 16)
-        .frame(height: Self.titlebarHeight)
-    }
-
-    /// 翻译菜单：用系统 Picker，勾选标记是原生的，不再手拼 "✓ "
-    private var translationMenu: some View {
-        Menu {
-            Picker("翻译引擎", selection: Binding(
-                get: { settings.translationEngine },
-                set: { engine in
-                    settings.translationEngine = engine
-                    if engine == .server { providerStore.refresh() }
-                })) {
-                Text("Apple 本地").tag(AppSettings.TranslationEngine.apple)
-                Text("服务端（LLM/MT）").tag(AppSettings.TranslationEngine.server)
-            }
-            .pickerStyle(.inline)
-
-            if settings.translationEngine == .apple {
-                Picker("大模型精修", selection: $settings.llmRefine) {
-                    Text("关：直接翻译，译文不再变").tag(false)
-                    Text("开：先出译文，约 2 秒后换成更准的").tag(true)
-                }
-                .pickerStyle(.inline)
-            }
-
-            if settings.translationEngine == .server {
-                if providerStore.providers.isEmpty {
-                    Text("服务启动后可用")
-                } else {
-                    Picker("服务商", selection: Binding(
-                        get: { providerStore.currentProvider },
-                        set: { providerStore.select(provider: $0) })) {
-                        ForEach(providerStore.providers) { preset in
-                            Text(preset.label).tag(preset.id)
-                        }
-                    }
-                    .pickerStyle(.inline)
-                    Picker("模型", selection: Binding(
-                        get: { providerStore.currentModel },
-                        set: { providerStore.selectModel($0) })) {
-                        ForEach(providerStore.modelsForCurrent, id: \.self) { name in
-                            Text(name).tag(name)
-                        }
-                    }
-                    .pickerStyle(.inline)
-                }
-            }
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "character.bubble").font(.system(size: 10))
-                Text(translateLabel).font(.system(size: 11.5, weight: .medium))
-                Image(systemName: "chevron.down").font(.system(size: 7.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(Capsule(style: .continuous).fill(Color.primary.opacity(0.06)))
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .help("切换翻译引擎、精修与模型")
-        .onAppear { providerStore.refresh() }
-    }
-
-    /// 工具条上显示当前翻译来源：Apple 本地 或 服务商/模型
-    private var translateLabel: String {
-        if settings.translationEngine == .apple { return settings.llmRefine ? "Apple 本地 · 精修" : "Apple 本地" }
-        if providerStore.currentModel.isEmpty {
-            return providerStore.currentProvider.isEmpty ? "翻译模型" : providerStore.currentProvider
-        }
-        return providerStore.currentModel
     }
 
     // MARK: - 悬浮控制条
@@ -412,7 +288,7 @@ struct ClassView: View {
                         .help("说话人（声学特征聚类，仅供参考）")
                 }
             }
-            if settings.outputMode != .translationOnly {
+            if settings.outputMode != .translationOnly, !line.source.isEmpty {
                 Text(line.source)
                     .font(.system(size: style.sourceFontSize))
                     .foregroundStyle(style.sourceColor)
@@ -522,7 +398,7 @@ struct ClassView: View {
             Text("准备好开始听课")
                 .font(.system(size: 26, weight: .semibold))
 
-            Text(store.languagePair + " · " + store.engineLabel)
+            Text(store.languageLabel + " · " + store.engineLabel)
                 .font(.system(size: 12.5))
                 .foregroundStyle(.secondary)
 
@@ -569,6 +445,203 @@ struct ClassView: View {
     }
 }
 
+
+// MARK: - 窗口工具栏
+
+/// 上课窗口的工具栏内容。挂在系统原生 NSToolbar 上（见 main.swift 的 ClassToolbar）：
+/// 放进标题栏区域的普通 SwiftUI 控件点不动（标题栏会截走点击），工具栏项才能点。
+struct ClassToolbarView: View {
+    enum Part { case leading, trailing }
+
+    @ObservedObject var store: ClassStore
+    @ObservedObject var settings: AppSettings
+    @ObservedObject var providerStore: ProviderStore
+    var part: Part
+
+    var body: some View {
+        switch part {
+        case .leading: leading
+        case .trailing: trailing
+        }
+    }
+
+    private var leading: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 7) {
+                StatusDot(color: store.phase.color(serviceReady: store.serviceReady),
+                          live: store.phase == .listening)
+                Text(store.phase.label(serviceReady: store.serviceReady))
+                    .font(.system(size: 12, weight: .medium))
+                    .crossfadeText(store.phase.label(serviceReady: store.serviceReady))
+                if store.phase == .listening {
+                    Text(store.elapsedLabel)
+                        .font(.system(size: 12, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .transition(.opacity)
+                }
+            }
+            .padding(.horizontal, 6)
+            .animation(Motion.snappy, value: store.phase == .listening)
+            languageMenu
+        }
+        .fixedSize()
+    }
+
+    private var trailing: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 5) {
+                Image(systemName: "waveform").font(.system(size: 10, weight: .medium))
+                Text(store.engineLabel).font(.system(size: 11.5, weight: .medium))
+            }
+            .foregroundStyle(Theme.teal)
+            .help("识别引擎（在设置 → 转写里切换）")
+            translationMenu
+        }
+        .padding(.horizontal, 6)
+        .fixedSize()
+    }
+
+
+    /// 语言菜单：自动识别（同时听几种候选语言，按讲话自动切换）或固定一种
+    private var languageMenu: some View {
+        Menu {
+            if settings.engineKind != .apple {
+                Text("自动识别语言只在「Apple 语音」引擎下可用")
+            }
+            Picker("识别语言", selection: $settings.autoDetectLanguage) {
+                Text("自动识别讲的是哪种语言").tag(true)
+                Text("固定一种语言").tag(false)
+            }
+            .pickerStyle(.inline)
+
+            if settings.autoDetectLanguage {
+                Section("候选语言（最多 \(SpokenLanguage.maxCandidates) 种，越少越准越省电）") {
+                    ForEach(SpokenLanguage.all) { language in
+                        Toggle(language.name, isOn: candidateBinding(language))
+                            .disabled(!canToggleCandidate(language))
+                    }
+                }
+            } else {
+                Picker("语言", selection: $settings.fixedLanguage) {
+                    ForEach(SpokenLanguage.all) { language in
+                        Text(language.name).tag(language.id)
+                    }
+                }
+                .pickerStyle(.inline)
+            }
+            if store.phase == .listening {
+                Divider()
+                Text("改动在下次开始听课时生效")
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Text(store.languageLabel)
+                    .font(.system(size: 12, weight: .medium))
+                    .crossfadeText(store.languageLabel)
+            }
+            .foregroundStyle(.secondary)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(settings.autoDetectLanguage
+              ? "自动识别：同时听 \(settings.listeningLanguages.map(\.name).joined(separator: "、"))，按讲话自动切换"
+              : "固定识别 \(settings.listeningLanguages.first?.name ?? "")")
+    }
+
+    private func candidateBinding(_ language: SpokenLanguage) -> Binding<Bool> {
+        Binding(
+            get: { settings.candidateLanguages.contains(language.id) },
+            set: { on in
+                var list = settings.candidateLanguages
+                if on {
+                    if !list.contains(language.id) { list.append(language.id) }
+                } else {
+                    list.removeAll { $0 == language.id }
+                }
+                settings.candidateLanguages = list
+            })
+    }
+
+    /// 至少留一种；满 4 种时没勾的不能再勾
+    private func canToggleCandidate(_ language: SpokenLanguage) -> Bool {
+        let picked = settings.candidateLanguages.contains(language.id)
+        if picked { return settings.candidateLanguages.count > 1 }
+        return settings.candidateLanguages.count < SpokenLanguage.maxCandidates
+    }
+
+    /// 翻译菜单：用系统 Picker，勾选标记是原生的，不再手拼 "✓ "
+    private var translationMenu: some View {
+        Menu {
+            Picker("翻译引擎", selection: Binding(
+                get: { settings.translationEngine },
+                set: { engine in
+                    settings.translationEngine = engine
+                    if engine == .server { providerStore.refresh() }
+                })) {
+                Text("Apple 本地").tag(AppSettings.TranslationEngine.apple)
+                Text("服务端（LLM/MT）").tag(AppSettings.TranslationEngine.server)
+            }
+            .pickerStyle(.inline)
+
+            if settings.translationEngine == .apple {
+                Picker("大模型精修", selection: $settings.llmRefine) {
+                    Text("关：直接翻译，译文不再变").tag(false)
+                    Text("开：先出译文，约 2 秒后换成更准的").tag(true)
+                }
+                .pickerStyle(.inline)
+            }
+
+            if settings.translationEngine == .server {
+                if providerStore.providers.isEmpty {
+                    Text("服务启动后可用")
+                } else {
+                    Picker("服务商", selection: Binding(
+                        get: { providerStore.currentProvider },
+                        set: { providerStore.select(provider: $0) })) {
+                        ForEach(providerStore.providers) { preset in
+                            Text(preset.label).tag(preset.id)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                    Picker("模型", selection: Binding(
+                        get: { providerStore.currentModel },
+                        set: { providerStore.selectModel($0) })) {
+                        ForEach(providerStore.modelsForCurrent, id: \.self) { name in
+                            Text(name).tag(name)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "character.bubble").font(.system(size: 10))
+                Text(translateLabel).font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Capsule(style: .continuous).fill(Color.primary.opacity(0.06)))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("切换翻译引擎、精修与模型")
+        .onAppear { providerStore.refresh() }
+    }
+
+    /// 工具条上显示当前翻译来源：Apple 本地 或 服务商/模型
+    private var translateLabel: String {
+        if settings.translationEngine == .apple { return settings.llmRefine ? "Apple 本地 · 精修" : "Apple 本地" }
+        if providerStore.currentModel.isEmpty {
+            return providerStore.currentProvider.isEmpty ? "翻译模型" : providerStore.currentProvider
+        }
+        return providerStore.currentModel
+    }
+
+}
+
 // MARK: - 主题与装饰
 
 enum Theme {
@@ -591,22 +664,34 @@ enum Theme {
 }
 
 /// 空态的音频可视化：一排会呼吸的竖条。
-/// 用 TimelineView 驱动，不需要 @State（本机没有 SwiftUI 宏插件）。
+/// 用 Canvas 直接画：之前 14 个 Capsule 视图每帧都触发整棵视图树重排，
+/// 空闲时 aula 占 17% CPU；画布尺寸固定，只重绘不重排。
 private struct AudioBars: View {
+    /// 窗口不在前台时停住：平时 aula 多半待在后台，没必要一直重绘
+    @Environment(\.controlActiveState) private var activeState
+
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: Motion.reduced)) { context in
+        TimelineView(.animation(minimumInterval: 1.0 / 15.0,
+                                paused: Motion.reduced || activeState == .inactive)) { context in
             let t = context.date.timeIntervalSinceReferenceDate
-            HStack(alignment: .center, spacing: 3) {
-                ForEach(0..<14, id: \.self) { index in
+            Canvas { graphics, size in
+                let count = 14
+                let barWidth: CGFloat = 3
+                let gap: CGFloat = 3
+                let total = CGFloat(count) * barWidth + CGFloat(count - 1) * gap
+                var x = (size.width - total) / 2
+                for index in 0..<count {
                     let phase = t * 2.1 + Double(index) * 0.55
                     let height = 6 + abs(sin(phase)) * 22
-                    Capsule()
-                        .fill(Theme.teal.opacity(0.5))
-                        .frame(width: 3, height: height)
+                    let rect = CGRect(x: x, y: (size.height - height) / 2, width: barWidth, height: height)
+                    graphics.fill(Path(roundedRect: rect, cornerRadius: barWidth / 2),
+                                  with: .color(Theme.teal.opacity(0.5)))
+                    x += barWidth + gap
                 }
             }
-            .frame(height: 30)
         }
+        .frame(width: 90, height: 30)
+        .accessibilityHidden(true)
     }
 }
 
@@ -734,5 +819,49 @@ private struct FollowTracker: ViewModifier {
         } else {
             content
         }
+    }
+}
+
+/// 上课窗口的原生工具栏：左边状态 + 语言，右边识别引擎 + 翻译。
+/// 每一组是一个工具栏项，内容是 SwiftUI（NSHostingView），按内容自适应宽度。
+final class ClassToolbar: NSObject, NSToolbarDelegate {
+    private static let leadingID = NSToolbarItem.Identifier("aula.class.leading")
+    private static let trailingID = NSToolbarItem.Identifier("aula.class.trailing")
+
+    let toolbar = NSToolbar(identifier: "aula.class.toolbar")
+    private let leadingView: NSView
+    private let trailingView: NSView
+
+    init(store: ClassStore, settings: AppSettings, providerStore: ProviderStore) {
+        let leading = NSHostingView(rootView: ClassToolbarView(store: store, settings: settings,
+                                                               providerStore: providerStore, part: .leading))
+        let trailing = NSHostingView(rootView: ClassToolbarView(store: store, settings: settings,
+                                                                providerStore: providerStore, part: .trailing))
+        if #available(macOS 13.3, *) {
+            leading.sizingOptions = [.intrinsicContentSize]
+            trailing.sizingOptions = [.intrinsicContentSize]
+        }
+        leadingView = leading
+        trailingView = trailing
+        super.init()
+        toolbar.delegate = self
+        toolbar.displayMode = .iconOnly
+        toolbar.allowsUserCustomization = false
+    }
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [Self.leadingID, .flexibleSpace, Self.trailingID]
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        toolbarDefaultItemIdentifiers(toolbar)
+    }
+
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
+                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+        item.view = itemIdentifier == Self.leadingID ? leadingView : trailingView
+        item.visibilityPriority = .high
+        return item
     }
 }

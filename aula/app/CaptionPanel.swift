@@ -280,7 +280,7 @@ final class CaptionPanel: NSObject, NSWindowDelegate {
             }
             for line in tail.reversed() {
                 if !line.target.isEmpty { specs.append(Spec(text: line.target, role: .target)) }
-                specs.append(Spec(text: line.source, role: .source))
+                if !line.source.isEmpty { specs.append(Spec(text: line.source, role: .source)) }
             }
         }
 

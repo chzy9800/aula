@@ -65,6 +65,8 @@ final class AppleTranslator: ObservableObject {
             let low = TranslationSession(installedSource: from, target: to, preferredStrategy: .highFidelity)
             finalSession = high
             draftSession = low
+            finalChain = nil
+            chunkChain = nil
             AppLog.write("apple-translate: 直接会话已建立（macOS 26）")
             // 预热：第一句不用再等 ~1s
             Task {

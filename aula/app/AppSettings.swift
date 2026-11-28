@@ -179,6 +179,21 @@ final class AppSettings: ObservableObject {
     @Published var whisperModel: WhisperModel { didSet { persist() } }
     @Published var toneStyle: ToneStyle { didSet { persist() } }
     @Published var translationEngine: TranslationEngine { didSet { persist() } }
+    /// 自动识别讲的是哪种语言（Apple 引擎）：同时听候选语言，按识别出的文字判断
+    @Published var autoDetectLanguage: Bool { didSet { persist() } }
+    /// 自动识别的候选语言（1–4 种）
+    @Published var candidateLanguages: [String] { didSet { persist() } }
+    /// 关掉自动识别时固定用的语言
+    @Published var fixedLanguage: String { didSet { persist() } }
+
+    /// 这次听课要同时听哪几种语言
+    var listeningLanguages: [SpokenLanguage] {
+        if autoDetectLanguage {
+            let picked = candidateLanguages.compactMap(SpokenLanguage.find)
+            return picked.isEmpty ? [SpokenLanguage.spanish] : Array(picked.prefix(SpokenLanguage.maxCandidates))
+        }
+        return [SpokenLanguage.find(fixedLanguage) ?? SpokenLanguage.spanish]
+    }
     /// Apple 本地翻译先出，再交给服务端大模型精修（术语、上下文更准，约 2 秒后替换）。
     /// 默认关：用户反馈译文"先出一版、2 秒后又变一版"来回变，看着累。要术语准再手动开。
     @Published var llmRefine: Bool { didSet { persist() } }
@@ -220,6 +235,9 @@ final class AppSettings: ObservableObject {
             defaults.set(true, forKey: "aula.migrated.llmRefineOff")
         }
         llmRefine = defaults.object(forKey: Self.prefix + "llmRefine") as? Bool ?? false
+        autoDetectLanguage = defaults.object(forKey: Self.prefix + "autoDetect") as? Bool ?? true
+        candidateLanguages = defaults.stringArray(forKey: Self.prefix + "candidates") ?? ["es-ES", "en-US"]
+        fixedLanguage = defaults.string(forKey: Self.prefix + "fixedLanguage") ?? "es-ES"
         toneStyle = ToneStyle(rawValue: defaults.string(forKey: Self.prefix + "tone") ?? "") ?? .casual
         outputMode = OutputMode(rawValue: defaults.string(forKey: Self.prefix + "outputMode") ?? "") ?? .bilingual
         translationPriority = TranslationPriority(rawValue: defaults.string(forKey: Self.prefix + "transPriority") ?? "") ?? .speed
@@ -254,6 +272,9 @@ final class AppSettings: ObservableObject {
         defaults.set(whisperModel.modelName, forKey: Self.prefix + "asrModel")
         defaults.set(translationEngine.rawValue, forKey: Self.prefix + "transEngine")
         defaults.set(llmRefine, forKey: Self.prefix + "llmRefine")
+        defaults.set(autoDetectLanguage, forKey: Self.prefix + "autoDetect")
+        defaults.set(candidateLanguages, forKey: Self.prefix + "candidates")
+        defaults.set(fixedLanguage, forKey: Self.prefix + "fixedLanguage")
         defaults.set(toneStyle.rawValue, forKey: Self.prefix + "tone")
         defaults.set(outputMode.rawValue, forKey: Self.prefix + "outputMode")
         defaults.set(translationPriority.rawValue, forKey: Self.prefix + "transPriority")
