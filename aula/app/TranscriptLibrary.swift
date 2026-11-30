@@ -31,9 +31,23 @@ final class TranscriptLibraryStore: ObservableObject {
     @Published private(set) var importStatus = ""
 
     private let baseURL: () -> String
+    /// 右侧复习界面（转写回放 / AI 分析 / 笔记）
+    let review: ReviewStore
+    /// 从上课窗口跳过来时要选中的课堂
+    private var pendingSelection: String?
 
     init(baseURL: @escaping () -> String) {
         self.baseURL = baseURL
+        self.review = ReviewStore(baseURL: baseURL)
+    }
+
+    /// 打开某节课的复习（上课窗口「课后复习与 AI 分析」）
+    func open(sessionId: String?, tab: ReviewStore.Tab) {
+        review.tab = tab
+        if let sessionId {
+            pendingSelection = sessionId
+            if sessions.contains(where: { $0.id == sessionId }) { selected = sessionId }
+        }
     }
 
     func reload() {
@@ -62,7 +76,10 @@ final class TranscriptLibraryStore: ObservableObject {
                 self.sessions = parsed
                 self.error = failure
                 self.loading = false
-                if self.selected == nil || !parsed.contains(where: { $0.id == self.selected }) {
+                if let pending = self.pendingSelection, parsed.contains(where: { $0.id == pending }) {
+                    self.pendingSelection = nil
+                    if self.selected == pending { self.loadDetail() } else { self.selected = pending }
+                } else if self.selected == nil || !parsed.contains(where: { $0.id == self.selected }) {
                     self.selected = parsed.first?.id
                 } else {
                     self.loadDetail()
@@ -74,6 +91,7 @@ final class TranscriptLibraryStore: ObservableObject {
     var selectedSession: SavedSession? { sessions.first { $0.id == selected } }
 
     func loadDetail() {
+        review.load(selected)
         guard let id = selected else { detail = []; return }
         detailLoading = true
         let url = baseURL() + "/api/sessions/\(id)"
@@ -202,7 +220,7 @@ struct TranscriptLibraryView: View {
             content
         }
         .animation(Motion.swap, value: model.importStatus.isEmpty)
-        .frame(minWidth: 760, minHeight: 480)
+        .frame(minWidth: 900, minHeight: 560)
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear { model.reload() }
     }
@@ -211,7 +229,7 @@ struct TranscriptLibraryView: View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("转录库").font(.system(size: 15, weight: .semibold))
-                Text("每节课结束后自动存档 · 双击或回车继续那节课")
+                Text("每节课自动存档 · 点时间回放录音 · AI 分析重点考点")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
@@ -304,66 +322,17 @@ struct TranscriptLibraryView: View {
         }
     }
 
-    // MARK: 右：整节双语
+    // MARK: 右：复习（转写回放 / AI 分析 / 笔记）
 
     @ViewBuilder
     private var detail: some View {
         if let session = model.selectedSession {
-            VStack(spacing: 0) {
-                HStack(alignment: .center, spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(session.title).font(.system(size: 14, weight: .semibold))
-                        Text("\(session.utterances) 句")
-                            .font(.system(size: 11).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("导出…") { model.export(session) }
-                        .controlSize(.small)
-                    Button {
-                        resume(session)
-                    } label: {
-                        Text("继续这节课").font(.system(size: 12, weight: .semibold))
-                    }
-                    .buttonStyle(PillButtonStyle(fill: Theme.teal, horizontal: 12, vertical: 5))
-                    .help("把这节课载回上课界面接着听（双击列表也行）")
-                }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 12)
-                Divider().opacity(0.3)
-                if model.detailLoading && model.detail.isEmpty {
-                    ProgressView().controlSize(.small)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if model.detail.isEmpty {
-                    Text("这节课没有内容")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 14) {
-                            ForEach(model.detail) { line in
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(line.source)
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(.secondary)
-                                    if !line.target.isEmpty {
-                                        Text(line.target)
-                                            .font(.system(size: 14, weight: .medium))
-                                    }
-                                }
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                        }
-                        .padding(.horizontal, 22)
-                        .padding(.vertical, 16)
-                    }
-                    .id(session.id)            // 换课时滚回顶部
-                    .transition(.opacity)
-                }
-            }
-            .animation(Motion.swap, value: model.selected)
+            SessionReviewView(review: model.review, player: model.review.player, title: session.title,
+                              onExport: { model.export(session) },
+                              onResume: { resume(session) })
+                .id(session.id)            // 换课时滚回顶部
+                .transition(.opacity)
+                .animation(Motion.swap, value: model.selected)
         } else {
             Text("选一节课查看转写")
                 .font(.system(size: 12))

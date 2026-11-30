@@ -31,16 +31,37 @@ struct ClassView: View {
     var onOpenSettings: () -> Void = {}
     var onToggleCaptions: () -> Void = {}
     var onDiagnose: () -> Void = {}
+    /// 打开转录库里这节课的复习界面（回放、分析）
+    var onOpenReview: (String?) -> Void = { _ in }
 
     var body: some View {
-        VStack(spacing: 0) {
+        HStack(spacing: 0) {
             ZStack(alignment: .bottom) {
                 transcript
                 controlBar
                     .padding(.horizontal, 22)
                     .padding(.bottom, 18)
+                if let toast = store.markToast {
+                    Text(toast)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Capsule(style: .continuous).fill(.regularMaterial)
+                            .shadow(color: .black.opacity(0.10), radius: 8, y: 3))
+                        .padding(.bottom, 74)
+                        .transition(Motion.reduced ? .opacity : .opacity.combined(with: .offset(y: 8)))
+                        .allowsHitTesting(false)
+                }
+            }
+            .background { markShortcuts }
+            if store.showNotesPanel {
+                Divider().opacity(0.5)
+                NotesPanel(store: store)
+                    .frame(width: 290)
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
             }
         }
+        .animation(Motion.ifAllowed(Motion.snappy), value: store.showNotesPanel)
         .frame(minWidth: 760, minHeight: 540)
         .background(background)
         .background { translationHook }
@@ -56,6 +77,45 @@ struct ClassView: View {
         if #available(macOS 15.0, *) {
             TranslationHook(translator: AppleTranslator.shared)
         }
+    }
+
+    /// 键盘标记：⌘1 重点 / ⌘2 没懂 / ⌘3 考点（悬停哪句标哪句，否则标最新一句），⌘J 开关笔记栏。
+    /// 按钮藏在背景里——快捷键必须挂在视图树里的按钮上才生效。
+    private var markShortcuts: some View {
+        ZStack {
+            ForEach(MarkKind.flags) { kind in
+                Button("") { store.toggleMark(kind) }
+                    .keyboardShortcut(KeyEquivalent(kind.shortcut ?? " "), modifiers: .command)
+            }
+            Button("") { store.showNotesPanel.toggle() }
+                .keyboardShortcut("j", modifiers: .command)
+        }
+        .opacity(0)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    /// 听课中音源不能换：控制条上那一格换成三个标记按钮
+    private var markButtons: some View {
+        HStack(spacing: 2) {
+            ForEach(MarkKind.flags) { kind in
+                Button {
+                    store.toggleMark(kind)
+                } label: {
+                    Label(kind.label, systemImage: kind.icon)
+                        .labelStyle(.iconOnly)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(kind.color)
+                        .frame(width: 34, height: 26)
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(QuietButtonStyle())
+                .help("把最新一句标为「\(kind.label)」（⌘\(kind.shortcut.map(String.init) ?? "")，全局 ⌥⌘\(kind.shortcut.map(String.init) ?? "")）")
+            }
+        }
+        .padding(3)
+        .background(Capsule(style: .continuous).fill(Color.primary.opacity(0.06)))
+        .transition(.opacity)
     }
 
     // MARK: - 悬浮控制条
@@ -80,14 +140,19 @@ struct ClassView: View {
             .keyboardShortcut("r", modifiers: [.command, .option])
             .help(store.canStop ? "停止听课（⌥⌘R）" : "开始听课（⌥⌘R）")
 
-            sourceSegment
+            Group {
+                if store.phase == .listening || store.phase == .starting {
+                    markButtons
+                } else {
+                    sourceSegment
+                }
+            }
+            .animation(Motion.swap, value: store.phase == .listening)
 
             Menu {
-                Button("生成听课记录") {
-                    store.showDigestSheet = true
-                    store.makeDigest()
-                }
-                .disabled(!store.canMakeDigest)
+                Button("课后复习与 AI 分析…") { onOpenReview(store.currentSessionId) }
+                    .disabled(store.currentSessionId == nil)
+                Button(store.showNotesPanel ? "收起笔记栏" : "显示笔记栏") { store.showNotesPanel.toggle() }
                 Button("字幕浮窗") { onToggleCaptions() }
                 Button("音频诊断…") { onDiagnose() }
                 Divider()
@@ -106,11 +171,13 @@ struct ClassView: View {
 
             Spacer(minLength: 6)
 
-            Text("\(store.lines.count) 句")
-                .font(.system(size: 11.5).monospacedDigit())
-                .foregroundStyle(.secondary)
-                .numericTransition(store.lines.count)
-                .padding(.trailing, 8)
+            if !store.showNotesPanel {
+                Text("\(store.lines.count) 句")
+                    .font(.system(size: 11.5).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .numericTransition(store.lines.count)
+                    .padding(.trailing, 8)
+            }
         }
         .padding(7)
         .fixedSize(horizontal: false, vertical: true)
@@ -207,6 +274,14 @@ struct ClassView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .modifier(FollowTracker(following: $store.followLatest))
+            .onChange(of: store.scrollTarget) { target in
+                guard let target else { return }
+                store.followLatest = false
+                withAnimation(Motion.ifAllowed(.easeInOut(duration: 0.3))) {
+                    proxy.scrollTo(target, anchor: .center)
+                }
+                store.scrollTarget = nil
+            }
             .onChange(of: bottomSignature) { _ in
                 // 用户往上翻着看旧句子时不抢滚动条；跟随模式下才自动到底
                 if store.followLatest { scrollToBottom(proxy) }
@@ -266,11 +341,18 @@ struct ClassView: View {
     }
 
     private func row(_ line: ClassStore.Line) -> some View {
-        VStack(alignment: style.alignment.horizontal, spacing: 4) {
+        let flags = store.kinds(for: line.id)
+        let notes = store.marks.filter { $0.kind == .note && $0.seq == line.id }
+        return VStack(alignment: style.alignment.horizontal, spacing: 4) {
             HStack(spacing: 7) {
-                Text(Stamp.clock(line.at))
+                // 有时间轴就显示课堂时间（和录音、笔记对得上），老数据退回墙上时间
+                Text(line.endMs > 0 ? Timecode.label(line.startMs) : Stamp.clock(line.at))
                     .font(.system(size: 10).monospacedDigit())
                     .foregroundStyle(.tertiary)
+                    .help(Stamp.clock(line.at))
+                ForEach(MarkKind.flags.filter { flags.contains($0) }) { kind in
+                    MarkBadge(kind: kind)
+                }
                 if line.refined {
                     Circle()
                         .fill(Color(nsColor: .systemGreen).opacity(0.7))
@@ -314,10 +396,54 @@ struct ClassView: View {
                     }
                 }
             }
+            // 钉在这句上的随堂笔记，跟在句子下面
+            ForEach(notes) { note in
+                Label(note.text, systemImage: "pencil")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.teal)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 2)
+                    .transition(.opacity)
+            }
         }
         .frame(maxWidth: .infinity, alignment: style.alignment.frameAlignment)
+        .background(alignment: .leading) {
+            // 标过的句子左侧一道色条：一眼看出哪里标了
+            if let first = MarkKind.flags.first(where: { flags.contains($0) }) {
+                Capsule(style: .continuous)
+                    .fill(first.color.opacity(0.75))
+                    .frame(width: 3)
+                    .padding(.vertical, 2)
+                    .offset(x: -12)
+                    .transition(.opacity)
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Theme.teal.opacity(store.highlightedLine == line.id ? 0.12 : 0))
+                .padding(-6)
+        )
+        .overlay(alignment: .topTrailing) {
+            if store.hoveredLine == line.id {
+                MarkToggleRow(active: flags) { kind in store.toggleMark(kind, seq: line.id) }
+                    .offset(y: -4)
+                    .transition(.opacity)
+            }
+        }
+        .animation(Motion.ifAllowed(Motion.snappy), value: flags)
+        .animation(Motion.swap, value: store.hoveredLine == line.id)
+        .animation(Motion.swap, value: store.highlightedLine == line.id)
         .contentShape(Rectangle())
+        .onHover { inside in
+            if inside { store.hoveredLine = line.id } else if store.hoveredLine == line.id { store.hoveredLine = nil }
+        }
         .contextMenu {
+            ForEach(MarkKind.flags) { kind in
+                Button(flags.contains(kind) ? "取消「\(kind.label)」" : "标为「\(kind.label)」") {
+                    store.toggleMark(kind, seq: line.id)
+                }
+            }
+            Divider()
             Button("复制译文") { Clipboard.copy(line.target) }
                 .disabled(line.target.isEmpty)
             Button("复制原文") { Clipboard.copy(line.source) }
@@ -496,6 +622,17 @@ struct ClassToolbarView: View {
             .foregroundStyle(Theme.teal)
             .help("识别引擎（在设置 → 转写里切换）")
             translationMenu
+            Button {
+                store.showNotesPanel.toggle()
+            } label: {
+                Image(systemName: "sidebar.right")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(store.showNotesPanel ? Theme.teal : Color.secondary)
+                    .frame(width: 26, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(store.showNotesPanel ? "收起笔记栏（⌘J）" : "显示笔记栏（⌘J）")
         }
         .padding(.horizontal, 6)
         .fixedSize()

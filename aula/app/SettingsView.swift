@@ -237,6 +237,11 @@ struct SettingsView: View {
                     hint("只听这一种语言。讲中文时只显示原文，不翻译。")
                 }
             }
+            settingRow("保存课堂录音") {
+                Toggle("", isOn: $settings.saveRecording).labelsHidden()
+            }
+            hint("录音只存在这台 Mac 上（约每小时 20 MB）。课后在转录库里点任意一句的时间，就从那里回放；"
+                 + "关掉后时间点照样记，只是没有声音可听。删课堂时录音一起删。")
             divider
             // 模型与语言包状态：**不随引擎选择隐藏**——用户切到 Apple 后
             // 也需要知道 whisper 模型下没下、Apple 语言包缺不缺。

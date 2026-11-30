@@ -62,6 +62,31 @@ CREATE TABLE IF NOT EXISTS summaries (
 );
 
 CREATE INDEX IF NOT EXISTS idx_summaries_session ON summaries(session_id, id DESC);
+
+-- 课上标记与随堂笔记：钉在某一句（seq）和录音时间轴（at_ms）上，课后点一下就能回到那里。
+-- kind: important 重点 / confused 没听懂 / exam 考点 / note 笔记（text 是正文）
+CREATE TABLE IF NOT EXISTS marks (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    seq         INTEGER,
+    kind        TEXT NOT NULL DEFAULT 'note',
+    text        TEXT NOT NULL DEFAULT '',
+    at_ms       INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_marks_session ON marks(session_id, at_ms);
+
+-- 课堂录音：一节课可能分几次听（继续上次课堂），每次一个文件。
+-- offset_ms 是这个文件在整节课时间轴上的起点，utterances.start_ms 用的是同一条时间轴。
+CREATE TABLE IF NOT EXISTS recordings (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    path        TEXT NOT NULL,
+    offset_ms   INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL
+);
 """
 
 
@@ -194,12 +219,19 @@ def add_utterance(
     confidence: Optional[float] = None,
     latency_ms: Optional[int] = None,
     speaker: str = "",
+    seq: Optional[int] = None,
 ) -> Dict[str, Any]:
+    """``seq`` 由客户端给时沿用它：Apple 引擎的句子是并发翻译完才入库的，
+    到达顺序和说话顺序不一样，服务端自己数会和界面上的编号对不上（标记就钉错句）。"""
     stamp = _now()
     with _connect(db_path) as conn:
-        seq = conn.execute(
-            "SELECT COALESCE(MAX(seq), 0) + 1 FROM utterances WHERE session_id = ?", (session_id,)
-        ).fetchone()[0]
+        taken = seq is not None and seq > 0 and conn.execute(
+            "SELECT 1 FROM utterances WHERE session_id = ? AND seq = ?", (session_id, seq)
+        ).fetchone() is not None
+        if seq is None or seq <= 0 or taken:
+            seq = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM utterances WHERE session_id = ?", (session_id,)
+            ).fetchone()[0]
         cursor = conn.execute(
             "INSERT INTO utterances (session_id, seq, start_ms, end_ms, source, target, confidence, latency_ms, speaker, created_at)"
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -288,11 +320,19 @@ def add_summary(
     return _decode_summary(dict(row)) if row else {}
 
 
-def latest_summary(db_path: Path, session_id: str) -> Optional[Dict[str, Any]]:
+def latest_summary(db_path: Path, session_id: str, kind: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """最近一次总结。``kind`` 不给时排除课堂分析（analysis），保持老接口的含义。"""
     with _connect(db_path) as conn:
-        row = conn.execute(
-            "SELECT * FROM summaries WHERE session_id = ? ORDER BY id DESC LIMIT 1", (session_id,)
-        ).fetchone()
+        if kind is None:
+            row = conn.execute(
+                "SELECT * FROM summaries WHERE session_id = ? AND kind != 'analysis' ORDER BY id DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM summaries WHERE session_id = ? AND kind = ? ORDER BY id DESC LIMIT 1",
+                (session_id, kind),
+            ).fetchone()
     return _decode_summary(dict(row)) if row else None
 
 
@@ -313,6 +353,100 @@ def _decode_summary(data: Dict[str, Any]) -> Dict[str, Any]:
     return data
 
 
+# —— 标记与随堂笔记 ——
+
+MARK_KINDS = ("important", "confused", "exam", "note")
+
+
+def add_mark(db_path: Path, session_id: str, kind: str, seq: Optional[int] = None,
+             text: str = "", at_ms: int = 0) -> Dict[str, Any]:
+    if kind not in MARK_KINDS:
+        raise ValueError("未知标记类型：%s" % kind)
+    stamp = _now()
+    with _connect(db_path) as conn:
+        cursor = conn.execute(
+            "INSERT INTO marks (session_id, seq, kind, text, at_ms, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (session_id, seq, kind, text.strip(), max(0, int(at_ms)), stamp),
+        )
+        conn.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (stamp, session_id))
+        row = conn.execute("SELECT * FROM marks WHERE id = ?", (cursor.lastrowid,)).fetchone()
+    return dict(row) if row else {}
+
+
+def list_marks(db_path: Path, session_id: str) -> List[Dict[str, Any]]:
+    with _connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM marks WHERE session_id = ? ORDER BY at_ms ASC, id ASC", (session_id,)
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def update_mark(db_path: Path, session_id: str, mark_id: int, **fields: Any) -> Optional[Dict[str, Any]]:
+    updates = {k: v for k, v in fields.items() if k in ("text", "kind") and v is not None}
+    if "kind" in updates and updates["kind"] not in MARK_KINDS:
+        raise ValueError("未知标记类型：%s" % updates["kind"])
+    with _connect(db_path) as conn:
+        if updates:
+            assignments = ", ".join("%s = ?" % key for key in updates)
+            conn.execute(
+                "UPDATE marks SET %s WHERE id = ? AND session_id = ?" % assignments,
+                list(updates.values()) + [mark_id, session_id],
+            )
+        row = conn.execute("SELECT * FROM marks WHERE id = ? AND session_id = ?", (mark_id, session_id)).fetchone()
+    return dict(row) if row else None
+
+
+def delete_mark(db_path: Path, session_id: str, mark_id: int) -> bool:
+    with _connect(db_path) as conn:
+        cursor = conn.execute("DELETE FROM marks WHERE id = ? AND session_id = ?", (mark_id, session_id))
+    return cursor.rowcount > 0
+
+
+# —— 录音 ——
+
+
+def add_recording(db_path: Path, session_id: str, path: str, offset_ms: int) -> Dict[str, Any]:
+    stamp = _now()
+    with _connect(db_path) as conn:
+        cursor = conn.execute(
+            "INSERT INTO recordings (session_id, path, offset_ms, duration_ms, created_at) VALUES (?, ?, ?, 0, ?)",
+            (session_id, path, max(0, int(offset_ms)), stamp),
+        )
+        row = conn.execute("SELECT * FROM recordings WHERE id = ?", (cursor.lastrowid,)).fetchone()
+    return dict(row) if row else {}
+
+
+def set_recording_duration(db_path: Path, session_id: str, recording_id: int, duration_ms: int) -> bool:
+    with _connect(db_path) as conn:
+        cursor = conn.execute(
+            "UPDATE recordings SET duration_ms = ? WHERE id = ? AND session_id = ?",
+            (max(0, int(duration_ms)), recording_id, session_id),
+        )
+    return cursor.rowcount > 0
+
+
+def list_recordings(db_path: Path, session_id: str) -> List[Dict[str, Any]]:
+    with _connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM recordings WHERE session_id = ? ORDER BY offset_ms ASC", (session_id,)
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def timeline_end_ms(db_path: Path, session_id: str) -> int:
+    """这节课时间轴目前走到哪：下一段录音从这里接着记。
+    没有录音（老课堂、关了录音）时退回已有句子的最大 end_ms。"""
+    with _connect(db_path) as conn:
+        rec = conn.execute(
+            "SELECT COALESCE(MAX(offset_ms + duration_ms), 0) FROM recordings WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()[0]
+        utt = conn.execute(
+            "SELECT COALESCE(MAX(end_ms), 0) FROM utterances WHERE session_id = ?", (session_id,)
+        ).fetchone()[0]
+    return int(max(rec or 0, utt or 0))
+
+
 # —— 导出 ——
 
 
@@ -328,4 +462,6 @@ def export_markdown(db_path: Path, session_id: str, include_transcript: bool = T
         note=get_note(db_path, session_id),
         summary=latest_summary(db_path, session_id),
         utterances=list_utterances(db_path, session_id) if include_transcript else [],
+        analysis=latest_summary(db_path, session_id, kind="analysis"),
+        marks=list_marks(db_path, session_id),
     )

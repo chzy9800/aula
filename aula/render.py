@@ -97,8 +97,18 @@ def render_export(
     note: str,
     summary: Optional[Dict[str, Any]],
     utterances: List[Dict[str, Any]],
+    analysis: Optional[Dict[str, Any]] = None,
+    marks: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
-    """导出结构：frontmatter → 总结 → 笔记 → 转写附录。"""
+    """导出结构：frontmatter → 课堂分析 → 总结 → 随堂笔记 → 转写附录。"""
+    from .analysis import render_markdown as render_analysis
+
+    marks = marks or []
+    marked: Dict[int, List[str]] = {}
+    badge = {"important": "⭐重点", "confused": "❓没懂", "exam": "📌考点"}
+    for mark in marks:
+        if mark.get("kind") in badge and mark.get("seq"):
+            marked.setdefault(int(mark["seq"]), []).append(badge[mark["kind"]])
     lines: List[str] = []
     lines.append("---")
     lines.append('title: "%s"' % str(session.get("title", "")).replace('"', "'"))
@@ -111,6 +121,19 @@ def render_export(
     lines.append("")
     lines.append("# %s" % session.get("title", "课堂记录"))
     lines.append("")
+
+    if analysis and analysis.get("content"):
+        lines.append("## 课堂分析")
+        lines.append("")
+        lines.extend(render_analysis(analysis["content"]))
+
+    notes = [m for m in marks if m.get("kind") == "note" and (m.get("text") or "").strip()]
+    if notes:
+        lines.append("## 随堂笔记")
+        lines.append("")
+        for mark in notes:
+            lines.append("- `%s` %s" % (_ms(mark.get("at_ms")), mark["text"].strip()))
+        lines.append("")
 
     if summary and summary.get("content"):
         lines.append("## 课堂总结")
@@ -134,7 +157,8 @@ def render_export(
         for item in utterances:
             source = (item.get("source") or "").strip()
             target = (item.get("target") or "").strip()
-            lines.append("**[%s]** %s" % (_ms(item.get("start_ms")), source))
+            flags = " ".join(marked.get(int(item.get("seq") or 0), []))
+            lines.append("**[%s]**%s %s" % (_ms(item.get("start_ms")), (" " + flags) if flags else "", source))
             if target:
                 lines.append("")
                 lines.append("　%s" % target)

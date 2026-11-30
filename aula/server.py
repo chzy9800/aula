@@ -37,7 +37,7 @@ from fastapi import BackgroundTasks, Body, FastAPI, HTTPException, Query, WebSoc
 from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, config, digest, doc_render, mt as mtmod, providers, reader, store
+from . import __version__, analysis, config, digest, doc_render, mt as mtmod, providers, reader, store
 from .diarize import SpeakerCache
 from .asr import ASRError, TimedASR, build_asr
 from .llm import LLMClient, LLMError, client_for
@@ -238,7 +238,11 @@ def create_app(settings: Optional[config.Settings] = None) -> FastAPI:
             "session": session,
             "note": store.get_note(db_path, session_id),
             "summary": store.latest_summary(db_path, session_id),
+            "analysis": store.latest_summary(db_path, session_id, kind="analysis"),
             "utterances": store.list_utterances(db_path, session_id),
+            "marks": store.list_marks(db_path, session_id),
+            "recordings": _existing_recordings(db_path, session_id),
+            "timeline_end_ms": store.timeline_end_ms(db_path, session_id),
         }
 
     @app.patch("/api/sessions/{session_id}")
@@ -250,8 +254,22 @@ def create_app(settings: Optional[config.Settings] = None) -> FastAPI:
 
     @app.delete("/api/sessions/{session_id}")
     async def remove_session(session_id: str) -> Dict[str, Any]:
-        if not store.delete_session(engines.settings.db_path(), session_id):
+        db_path = engines.settings.db_path()
+        recordings = store.list_recordings(db_path, session_id)
+        if not store.delete_session(db_path, session_id):
             raise HTTPException(status_code=404, detail="会话不存在")
+        # 录音跟着课堂一起删：只删 aula 自己的录音目录里的文件
+        audio_root = _audio_root().resolve()
+        for item in recordings:
+            path = Path(str(item.get("path") or "")).expanduser()
+            try:
+                if path.resolve().is_relative_to(audio_root) and path.is_file():
+                    path.unlink()
+            except OSError:
+                logger.warning("删除录音失败：%s", path)
+        folder = audio_root / session_id
+        if folder.is_dir() and not any(folder.iterdir()):
+            folder.rmdir()
         return {"deleted": session_id}
 
     @app.put("/api/sessions/{session_id}/note")
@@ -292,7 +310,142 @@ def create_app(settings: Optional[config.Settings] = None) -> FastAPI:
             target=target,
             start_ms=int(payload.get("start_ms") or 0),
             end_ms=int(payload.get("end_ms") or 0),
+            seq=int(payload["seq"]) if payload.get("seq") else None,
         )
+
+    # —— 课上标记与随堂笔记 ——
+
+    def _require_session(session_id: str) -> Path:
+        db_path = engines.settings.db_path()
+        if store.get_session(db_path, session_id) is None:
+            raise HTTPException(status_code=404, detail="会话不存在")
+        return db_path
+
+    @app.get("/api/sessions/{session_id}/marks")
+    async def list_marks(session_id: str) -> List[Dict[str, Any]]:
+        return store.list_marks(_require_session(session_id), session_id)
+
+    @app.post("/api/sessions/{session_id}/marks")
+    async def add_mark(session_id: str, payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+        db_path = _require_session(session_id)
+        kind = str(payload.get("kind") or "note")
+        text = str(payload.get("text") or "")
+        if kind == "note" and not text.strip():
+            raise HTTPException(status_code=400, detail="笔记是空的")
+        try:
+            return store.add_mark(db_path, session_id, kind=kind,
+                                  seq=int(payload["seq"]) if payload.get("seq") else None,
+                                  text=text, at_ms=int(payload.get("at_ms") or 0))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.patch("/api/sessions/{session_id}/marks/{mark_id}")
+    async def patch_mark(session_id: str, mark_id: int, payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+        db_path = _require_session(session_id)
+        try:
+            updated = store.update_mark(db_path, session_id, mark_id, text=payload.get("text"), kind=payload.get("kind"))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if updated is None:
+            raise HTTPException(status_code=404, detail="标记不存在")
+        return updated
+
+    @app.delete("/api/sessions/{session_id}/marks/{mark_id}")
+    async def remove_mark(session_id: str, mark_id: int) -> Dict[str, Any]:
+        if not store.delete_mark(_require_session(session_id), session_id, mark_id):
+            raise HTTPException(status_code=404, detail="标记不存在")
+        return {"deleted": mark_id}
+
+    # —— 课堂录音（点一句就从那里回放）——
+
+    def _audio_root() -> Path:
+        return Path(engines.settings.data_dir).expanduser() / "audio"
+
+    def _existing_recordings(db_path: Path, session_id: str) -> List[Dict[str, Any]]:
+        out = []
+        for item in store.list_recordings(db_path, session_id):
+            item["exists"] = Path(str(item.get("path") or "")).expanduser().is_file()
+            out.append(item)
+        return out
+
+    @app.post("/api/sessions/{session_id}/recordings")
+    async def add_recording(session_id: str, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+        """开一段新录音：服务端定文件名和它在时间轴上的起点，客户端只管往里写。"""
+        db_path = _require_session(session_id)
+        folder = _audio_root() / session_id
+        folder.mkdir(parents=True, exist_ok=True)
+        offset = store.timeline_end_ms(db_path, session_id)
+        ext = str(payload.get("ext") or "m4a").strip(".") or "m4a"
+        index = len(store.list_recordings(db_path, session_id)) + 1
+        path = folder / ("%02d-%d.%s" % (index, offset // 1000, ext))
+        return store.add_recording(db_path, session_id, str(path), offset)
+
+    @app.patch("/api/sessions/{session_id}/recordings/{recording_id}")
+    async def finish_recording(session_id: str, recording_id: int, payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+        db_path = _require_session(session_id)
+        if not store.set_recording_duration(db_path, session_id, recording_id, int(payload.get("duration_ms") or 0)):
+            raise HTTPException(status_code=404, detail="录音不存在")
+        return {"id": recording_id, "duration_ms": int(payload.get("duration_ms") or 0)}
+
+    # —— 课堂分析（重点 / 考点 / 难点 / 记忆点）——
+
+    analysis_jobs: Dict[str, Dict[str, Any]] = {}
+
+    async def _run_analysis(session_id: str) -> None:
+        db_path = engines.settings.db_path()
+        job = analysis_jobs[session_id]
+        model = engines.settings.resolved_summary_model()
+
+        def progress(message: str) -> None:
+            job["progress"] = message
+
+        try:
+            utterances = store.list_utterances(db_path, session_id)
+            marks = store.list_marks(db_path, session_id)
+            result = await asyncio.to_thread(analysis.analyze, utterances, marks, engines.client, model, progress)
+            record = store.add_summary(db_path, session_id, content=result, kind="analysis",
+                                       model=model, covers_upto=len(utterances))
+            job.update(status="done", progress="完成", record=record)
+            logger.info("课堂分析完成 %s：%d 句", session_id, len(utterances))
+        except Exception as exc:  # noqa: BLE001 —— 任何失败都要回到界面上
+            logger.warning("课堂分析失败 %s：%s", session_id, exc)
+            job.update(status="failed", error=str(exc).splitlines()[0][:300])
+
+    @app.post("/api/sessions/{session_id}/analysis")
+    async def start_analysis(session_id: str) -> Dict[str, Any]:
+        """后台跑，立刻返回；界面每秒轮询 GET 看进度。长课要一两分钟，不能让请求干等着。"""
+        db_path = _require_session(session_id)
+        if not store.count_utterances(db_path, session_id):
+            raise HTTPException(status_code=400, detail="这节课还没有转写，没法分析")
+        job = analysis_jobs.get(session_id)
+        if job and job.get("status") == "running":
+            return {"status": "running", "progress": job.get("progress", "")}
+        analysis_jobs[session_id] = {"status": "running", "progress": "准备中…"}
+        asyncio.get_running_loop().create_task(_run_analysis(session_id))
+        return {"status": "running", "progress": "准备中…"}
+
+    @app.get("/api/sessions/{session_id}/analysis")
+    async def get_analysis(session_id: str) -> Dict[str, Any]:
+        db_path = _require_session(session_id)
+        job = analysis_jobs.get(session_id)
+        if job and job.get("status") == "running":
+            return {"status": "running", "progress": job.get("progress", "")}
+        if job and job.get("status") == "failed":
+            failed = {"status": "failed", "error": job.get("error", "")}
+            analysis_jobs.pop(session_id, None)       # 报一次就清掉，下次进来看的是上一份成功的
+            latest = store.latest_summary(db_path, session_id, kind="analysis")
+            if latest:
+                failed["record"] = latest
+            return failed
+        latest = store.latest_summary(db_path, session_id, kind="analysis")
+        if latest is None:
+            return {"status": "none"}
+        # 分析之后又多了句子，或者又标了/记了东西 → 提示可以重新分析
+        newer_marks = any(str(m.get("created_at") or "") > str(latest.get("created_at") or "")
+                          for m in store.list_marks(db_path, session_id))
+        return {"status": "done", "record": latest,
+                "stale": newer_marks
+                or store.count_utterances(db_path, session_id) > int(latest.get("covers_upto") or 0)}
 
     # —— 总结 ——
 

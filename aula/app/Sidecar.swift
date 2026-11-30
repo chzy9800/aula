@@ -45,6 +45,12 @@ final class Sidecar: ObservableObject {
         onStateChange?(new, text)
     }
 
+    /// 自检用：不拉起进程，直接接到一个已经在跑的服务上
+    func attachForProbe(port: Int) {
+        self.port = port
+        setState(.ready, "已连接（自检）")
+    }
+
     init() {
         let logs = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/aula", isDirectory: true)
@@ -315,6 +321,12 @@ final class Sidecar: ObservableObject {
 
     static func post(_ urlString: String, payload: [String: Any], timeout: TimeInterval = 8) -> [String: Any]? {
         request(urlString, method: "POST", payload: payload, timeout: timeout)
+    }
+
+    /// PATCH（改标记、补录音时长）
+    @discardableResult
+    static func patch(_ urlString: String, payload: [String: Any], timeout: TimeInterval = 8) -> [String: Any]? {
+        request(urlString, method: "PATCH", payload: payload, timeout: timeout)
     }
 
     /// DELETE（删课堂）

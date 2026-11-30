@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import Combine
+import SwiftUI
 
 /// 课堂状态与录音。UI 只管读这里的 `@Published`，不碰音频和网络。
 ///
@@ -19,6 +20,9 @@ final class ClassStore: ObservableObject {
         var streaming: Bool = false
         /// 说话人标签（A/B/C）。轻量聚类算出来的，空表示没判断出来。
         var speaker: String = ""
+        /// 在整节课时间轴上的起止（毫秒），和录音对齐
+        var startMs: Int = 0
+        var endMs: Int = 0
 
         /// 复用同一个 formatter：列表长起来后每行 new 一个是明显的浪费
         private static let timeFormatter: DateFormatter = {
@@ -133,7 +137,165 @@ final class ClassStore: ObservableObject {
 
     /// 有转写、没在录音、没在生成 → 才能出听课记录
     var canMakeDigest: Bool {
-        sessionId != nil && !lines.isEmpty && !digestBusy && phase != .listening && phase != .starting
+        currentSessionId != nil && !lines.isEmpty && !digestBusy && phase != .listening && phase != .starting
+    }
+
+    /// 当前这节课的 id：Apple 引擎和 whisper 链路各自建课堂，界面只关心"现在是哪节"
+    var currentSessionId: String? { appleSessionId ?? sessionId }
+
+    // MARK: 随堂标记与笔记
+
+    /// 录音与时间轴（每句的 start_ms、每条标记的 at_ms 都按它记）
+    let recorder = ClassRecorder()
+    @Published private(set) var marks: [ClassMark] = []
+    /// 笔记输入框的内容（放这里而不是 @State，原因见 showDigestSheet）
+    @Published var noteDraft = ""
+    @Published var showNotesPanel: Bool = UserDefaults.standard.object(forKey: "aula.showNotesPanel") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showNotesPanel, forKey: "aula.showNotesPanel") }
+    }
+    /// 鼠标悬停的那句：⌘1/2/3 优先标它，否则标最新一句
+    @Published var hoveredLine: Int?
+    /// 让字幕列表滚到某句（点笔记里的时间时用）
+    @Published var scrollTarget: Int?
+    /// 点笔记跳过去时，那句闪一下底色
+    @Published private(set) var highlightedLine: Int?
+
+    func reveal(seq: Int) {
+        scrollTarget = seq
+        highlightedLine = seq
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self] in
+            if self?.highlightedLine == seq { self?.highlightedLine = nil }
+        }
+    }
+
+    /// 标完之后底部冒一下的提示
+    @Published private(set) var markToast: String?
+    private var toastWork: DispatchWorkItem?
+    /// 从转录库「继续这节课」后，下一次开始必须接着这节，不能按"每次新建课堂"开新的
+    private var keepSessionOnce = false
+    /// 正在说的这句大约从时间轴哪里开始（草稿第一次冒出来时记下）
+    private var sentenceStartMs: Int?
+    private var tempMarkId = -1
+
+    func kinds(for seq: Int) -> Set<MarkKind> {
+        Set(marks.filter { $0.seq == seq && $0.kind != .note }.map(\.kind))
+    }
+
+    /// 标记目标：悬停的那句 > 最新一句
+    private var markTargetSeq: Int? {
+        if let hoveredLine, lines.contains(where: { $0.id == hoveredLine }) { return hoveredLine }
+        return lines.last?.id
+    }
+
+    /// ⌘1/⌘2/⌘3、全局 ⌥⌘1/2/3、悬停按钮都走这里。再按一次取消。
+    func toggleMark(_ kind: MarkKind, seq explicit: Int? = nil) {
+        guard let sid = currentSessionId else {
+            flashToast("还没有课堂：先开始听课")
+            return
+        }
+        guard let seq = explicit ?? markTargetSeq else {
+            flashToast("还没有句子可以标")
+            return
+        }
+        if let existing = marks.first(where: { $0.seq == seq && $0.kind == kind }) {
+            withAnimation(Motion.ifAllowed(Motion.snappy)) { marks.removeAll { $0.id == existing.id } }
+            flashToast("已取消「\(kind.label)」")
+            if existing.id > 0 {
+                let url = baseURL + "/api/sessions/\(sid)/marks/\(existing.id)"
+                DispatchQueue.global(qos: .utility).async { _ = Sidecar.deleteAny(url) }
+            }
+            return
+        }
+        let atMs = lines.first(where: { $0.id == seq }).map { $0.startMs } ?? recorder.nowMs
+        let placeholder = ClassMark(id: nextTempId(), seq: seq, kind: kind, text: "", atMs: atMs)
+        withAnimation(Motion.ifAllowed(Motion.snappy)) { marks.append(placeholder) }
+        flashToast("已标「\(kind.label)」· \(Timecode.label(atMs))")
+        saveMark(placeholder, sid: sid)
+    }
+
+    /// 随手记一笔：钉在当前时间和最新一句上
+    func addNote() {
+        let text = noteDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        guard let sid = currentSessionId else {
+            flashToast("还没有课堂：先开始听课再记")
+            return
+        }
+        let live = phase == .listening || phase == .starting
+        let atMs = live ? recorder.nowMs : (lines.last?.startMs ?? 0)
+        let note = ClassMark(id: nextTempId(), seq: lines.last?.id, kind: .note, text: text, atMs: atMs)
+        withAnimation(Motion.ifAllowed(Motion.arrive)) { marks.append(note) }
+        noteDraft = ""
+        saveMark(note, sid: sid)
+    }
+
+    func deleteMark(_ mark: ClassMark) {
+        withAnimation(Motion.ifAllowed(Motion.snappy)) { marks.removeAll { $0.id == mark.id } }
+        guard let sid = currentSessionId, mark.id > 0 else { return }
+        let url = baseURL + "/api/sessions/\(sid)/marks/\(mark.id)"
+        DispatchQueue.global(qos: .utility).async { _ = Sidecar.deleteAny(url) }
+    }
+
+    private func nextTempId() -> Int {
+        tempMarkId -= 1
+        return tempMarkId
+    }
+
+    private func saveMark(_ mark: ClassMark, sid: String) {
+        var payload: [String: Any] = ["kind": mark.kind.rawValue, "text": mark.text, "at_ms": mark.atMs]
+        if let seq = mark.seq { payload["seq"] = seq }
+        let url = baseURL + "/api/sessions/\(sid)/marks"
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let saved = Sidecar.post(url, payload: payload).flatMap(ClassMark.init(json:))
+            DispatchQueue.main.async {
+                guard let self, let index = self.marks.firstIndex(where: { $0.id == mark.id }) else {
+                    // 存上之前用户已经取消了：服务端那条也删掉
+                    if let saved { DispatchQueue.global().async { _ = Sidecar.deleteAny(url + "/\(saved.id)") } }
+                    return
+                }
+                if let saved {
+                    self.marks[index].id = saved.id
+                } else {
+                    AppLog.write("marks: 保存失败（服务没响应），这条只在本次界面里")
+                }
+            }
+        }
+    }
+
+    private func loadMarks(_ items: [[String: Any]]?) {
+        marks = (items ?? []).compactMap(ClassMark.init(json:))
+    }
+
+    private func flashToast(_ text: String) {
+        toastWork?.cancel()
+        withAnimation(Motion.ifAllowed(Motion.arrive)) { markToast = text }
+        let work = DispatchWorkItem { [weak self] in
+            withAnimation(Motion.ifAllowed(Motion.swap)) { self?.markToast = nil }
+        }
+        toastWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: work)
+    }
+
+    /// 两路音频（麦克风 / 系统声音）都先过这里：录音、走时间轴，再交给识别
+    private func captured(_ samples: [Int16]) {
+        recorder.append(samples)
+        if settings.engineKind == .apple {
+            feedApple(samples)
+        } else {
+            vad.feed(samples: samples)
+        }
+    }
+
+    private func beginRecorder(sid: String) {
+        recorder.begin(sessionId: sid, baseURL: baseURL, save: settings.saveRecording)
+        vad.baseMs = Double(recorder.offsetMs)
+        sentenceStartMs = nil
+    }
+
+    /// 入库用的时间与编号
+    private func timing(_ seq: Int) -> [String: Any] {
+        guard let line = lines.first(where: { $0.id == seq }) else { return ["seq": seq] }
+        return ["seq": seq, "start_ms": line.startMs, "end_ms": line.endMs]
     }
 
     private let sidecar: Sidecar
@@ -265,13 +427,16 @@ final class ClassStore: ObservableObject {
 
     private func createSession() {
         // 续用上次课堂（对应 Start New Session / Keep Current Session）
-        if !settings.newSessionEachStart, let last = Self.lastSessionId,
+        let keep = keepSessionOnce || !settings.newSessionEachStart
+        keepSessionOnce = false
+        if keep, let last = Self.lastSessionId,
            let detail = Sidecar.getAny(baseURL + "/api/sessions/\(last)") as? [String: Any],
            let sid = detail["id"] as? String {
             sessionId = sid
             let stored = (detail["title"] as? String) ?? ""
             sessionTitle = stored.isEmpty ? "继续上次课堂" : stored
             // 把已有句子填回来，界面不是空的
+            loadMarks(detail["marks"] as? [[String: Any]])
             if let items = detail["utterances"] as? [[String: Any]] {
                 lines = items.compactMap { item -> Line? in
                     guard let seq = item["seq"] as? Int,
@@ -297,6 +462,7 @@ final class ClassStore: ObservableObject {
         Self.lastSessionId = sid
         sessionTitle = title
         lines = []
+        marks = []
         realtime.connect(baseURL: baseURL, sessionId: sid)
         // 等 ready 再开麦：服务端没准备好就发音频会被丢
     }
@@ -304,10 +470,14 @@ final class ClassStore: ObservableObject {
     /// 从转录库载入某节课继续看/继续说
     func resume(sessionID: String, title: String) {
         sessionId = sessionID
+        // Apple 引擎也接着这节课：之前只设了 sessionId，Apple 链路照样新建课堂，「继续」名不副实
+        appleSessionId = sessionID
+        keepSessionOnce = true
         Self.lastSessionId = sessionID
         sessionTitle = title
         if let detail = Sidecar.getAny(baseURL + "/api/sessions/\(sessionID)") as? [String: Any],
            let items = detail["utterances"] as? [[String: Any]] {
+            loadMarks(detail["marks"] as? [[String: Any]])
             lines = items.compactMap { item -> Line? in
                 guard let seq = item["seq"] as? Int,
                       let source = item["source"] as? String else { return nil }
@@ -315,7 +485,9 @@ final class ClassStore: ObservableObject {
                             target: (item["target"] as? String) ?? "",
                             refined: false,
                             latencyMs: (item["latency_ms"] as? Int) ?? 0,
-                            at: Date())
+                            at: Date(),
+                            startMs: (item["start_ms"] as? Int) ?? 0,
+                            endMs: (item["end_ms"] as? Int) ?? 0)
             }
         }
         setPhase(.idle, lines.isEmpty ? "已载入课堂（暂无句子）" : "已载入课堂 · \(lines.count) 句")
@@ -327,7 +499,12 @@ final class ClassStore: ObservableObject {
         set { UserDefaults.standard.set(newValue, forKey: "aula.lastSessionId") }
     }
 
+    /// 自检用：音频由外部喂（--probe-class-apple），不开麦克风/系统声音
+    var externalAudio = false
+    func feedExternal(_ samples: [Int16]) { captured(samples) }
+
     private func beginCapture() {
+        if externalAudio { return }
         switch sourceKind {
         case .microphone:
             beginMicrophone()
@@ -388,7 +565,8 @@ final class ClassStore: ObservableObject {
         // 新句子和旧句子 id 撞号，译文按 id 写回时写到了旧句子上，新句子永远停在「…▌」，
         // 重复 id 还让列表渲染和自动滚动乱跳。现在：每次开始新课堂就真的开新课堂；
         // 续用当前课堂时，编号接着已有的最大值往后数。
-        if settings.newSessionEachStart { appleSessionId = nil }
+        if settings.newSessionEachStart && !keepSessionOnce { appleSessionId = nil }
+        keepSessionOnce = false
         followLatest = true
         draft = nil
         sentenceStreamer.reset()
@@ -418,6 +596,7 @@ final class ClassStore: ObservableObject {
                 return
             }
             ensureAppleSession()
+            if let sid = appleSessionId { beginRecorder(sid: sid) }
             if settings.translationEngine == .apple, !spokenLanguage.isTarget {
                 appleTranslator.activate(source: spokenLanguage.translationCode, target: "zh-Hans")
             }
@@ -429,6 +608,7 @@ final class ClassStore: ObservableObject {
         }
         appleSpeech.onPartial = { [weak self] text in
             guard let self else { return }
+            self.noteSentenceStart()
             self.draft = Line(id: self.draftKey, source: text, target: "",
                               refined: false, latencyMs: 0, at: Date(), streaming: true)
         }
@@ -442,6 +622,7 @@ final class ClassStore: ObservableObject {
         }
 
         ensureAppleSession()
+        if let sid = appleSessionId { beginRecorder(sid: sid) }
         if #available(macOS 15.0, *), settings.translationEngine == .apple {
             appleTranslator.activate(source: "es", target: "zh-Hans")
         }
@@ -459,6 +640,7 @@ final class ClassStore: ObservableObject {
     private func bindAppleCallbacks() {
         let partial: (String) -> Void = { [weak self] text in
             guard let self else { return }
+            self.noteSentenceStart()
             self.draft = Line(id: self.draftKey, source: text, target: "",
                               refined: false, latencyMs: 0, at: Date(), streaming: true)
         }
@@ -478,7 +660,11 @@ final class ClassStore: ObservableObject {
             appleSpeechV2.onPartial = { [weak self] text in
                 guard let self else { return }
                 let result = self.sentenceStreamer.update(volatile: text)
-                for sentence in result.sentences { self.commitAppleLine(sentence, placeholder: self.draftPlaceholder(for: sentence)) }
+                // 定稿时下一句已经冒出几个词：这句其实在那几个词之前就说完了
+                let tailWords = SentenceStreamer.words(result.tail).count
+                for sentence in result.sentences {
+                    self.commitAppleLine(sentence, placeholder: self.draftPlaceholder(for: sentence), tailWords: tailWords)
+                }
                 self.showDraft(result.tail)
             }
             appleSpeechV2.onFinal = { [weak self] text in
@@ -500,6 +686,7 @@ final class ClassStore: ObservableObject {
     private func showDraft(_ tail: String) {
         // 识别器偶尔把句末问号单独吐出来，只剩标点的草稿不显示
         guard tail.contains(where: { $0.isLetter || $0.isNumber }) else { draft = nil; return }
+        noteSentenceStart()
         var previous = ""
         if let old = draft, Self.sameSentence(old.source, tail) {
             previous = old.target
@@ -683,21 +870,37 @@ final class ClassStore: ObservableObject {
         return placeholder
     }
 
-    private func commitAppleLine(_ text: String, placeholder: String = "") {
+    /// 草稿冒头：识别器出字比开口晚约 1.2 秒，往前倒一点
+    private func noteSentenceStart() {
+        guard sentenceStartMs == nil else { return }
+        sentenceStartMs = max(recorder.offsetMs, recorder.nowMs - 1200)
+    }
+
+    /// 每个词约 0.33 秒（西语/英语课堂语速），用来把"已经说出去的尾巴"折回时间
+    private static let msPerWord = 330
+
+    private func commitAppleLine(_ text: String, placeholder: String = "", tailWords: Int = 0) {
         guard !text.isEmpty else { return }
         appleSeq += 1
         let seq = appleSeq
         let sid = appleSessionId
+        let floor = max(recorder.offsetMs, sentenceStartMs ?? recorder.offsetMs)
+        let endMs = max(floor, recorder.nowMs - tailWords * Self.msPerWord)
+        let startMs = min(sentenceStartMs ?? max(recorder.offsetMs, endMs - 4000), endMs)
+        // 一段草稿里切出好几句时，下一句从这句结束处接着算
+        sentenceStartMs = draft == nil ? nil : endMs
         // 讲的就是中文：不用翻译，整句直接作为"译文"那一行显示
         if spokenLanguage.isTarget {
             lines.append(Line(id: seq, source: "", target: text,
-                              refined: false, latencyMs: 0, at: Date(), streaming: false))
+                              refined: false, latencyMs: 0, at: Date(), streaming: false,
+                              startMs: startMs, endMs: endMs))
             persistLine(seq: seq, source: text, target: text, sid: sid)
             return
         }
         if !placeholder.isEmpty { AppLog.write("commit: #\(seq) 先挂草稿译文「\(String(placeholder.suffix(20)))」") }
         lines.append(Line(id: seq, source: text, target: placeholder,
-                          refined: false, latencyMs: 0, at: Date(), streaming: true))
+                          refined: false, latencyMs: 0, at: Date(), streaming: true,
+                          startMs: startMs, endMs: endMs))
 
         // 本地翻译：无网络、无额度，延迟最低（AirTranslate 的做法）
         if settings.translationEngine == .apple, #available(macOS 15.0, *) {
@@ -737,8 +940,10 @@ final class ClassStore: ObservableObject {
             return
         }
         let url = baseURL + "/api/sessions/\(sid)/utterance"
+        let payload: [String: Any] = (["source": text, "translate": true] as [String: Any])
+            .merging(timing(seq)) { a, _ in a }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = Sidecar.post(url, payload: ["source": text, "translate": true], timeout: 40)
+            let result = Sidecar.post(url, payload: payload, timeout: 40)
             DispatchQueue.main.async {
                 guard let self else { return }
                 guard let index = self.lines.firstIndex(where: { $0.id == seq }) else { return }
@@ -760,9 +965,10 @@ final class ClassStore: ObservableObject {
         guard let sid else { return }
         let url = baseURL + "/api/sessions/\(sid)/utterance"
         let started = Date()
+        let payload: [String: Any] = (["source": text, "translate": true, "fallback_target": appleTarget] as [String: Any])
+            .merging(timing(seq)) { a, _ in a }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = Sidecar.post(url, payload: ["source": text, "translate": true,
-                                                     "fallback_target": appleTarget], timeout: 40)
+            let result = Sidecar.post(url, payload: payload, timeout: 40)
             DispatchQueue.main.async {
                 guard let self else { return }
                 let refined = (result?["target"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -784,8 +990,10 @@ final class ClassStore: ObservableObject {
     private func persistLine(seq: Int, source: String, target: String, sid: String?) {
         guard let sid else { return }
         let url = baseURL + "/api/sessions/\(sid)/utterance"
+        let payload: [String: Any] = (["source": source, "target": target] as [String: Any])
+            .merging(timing(seq)) { a, _ in a }
         DispatchQueue.global(qos: .utility).async {
-            _ = Sidecar.post(url, payload: ["source": source, "target": target], timeout: 20)
+            _ = Sidecar.post(url, payload: payload, timeout: 20)
         }
     }
 
@@ -803,6 +1011,7 @@ final class ClassStore: ObservableObject {
         Self.lastSessionId = sid
         sessionTitle = title
         lines = []
+        marks = []
     }
 
     /// 系统声音：ScreenCaptureKit 进程内抓混音。首次会弹屏幕录制授权。
@@ -848,11 +1057,7 @@ final class ClassStore: ObservableObject {
         if micChunks % 40 == 0 {
             AppLog.write("mic: chunks=\(micChunks) peak=\(micPeak) srcRate=\(Int(buffer.format.sampleRate))")
         }
-        if settings.engineKind == .apple {
-            feedApple(chunk)
-        } else {
-            vad.feed(samples: chunk)
-        }
+        captured(chunk)
     }
 
     func stop() {
@@ -870,6 +1075,8 @@ final class ClassStore: ObservableObject {
     }
 
     private func teardownCapture() {
+        recorder.finish()
+        sentenceStartMs = nil
         resetDraftChunks()
         stopApple()
         if #available(macOS 15.0, *) {
@@ -909,12 +1116,7 @@ final class ClassStore: ObservableObject {
         }
         // 系统声音与麦克风走同一个 VAD，切句口径一致
         systemAudio.onSamples = { [weak self] samples in
-            guard let self else { return }
-            if self.settings.engineKind == .apple {
-                self.feedApple(samples)
-            } else {
-                self.vad.feed(samples: samples)
-            }
+            self?.captured(samples)
         }
         systemAudio.onFailure = { [weak self] message in
             guard let self, self.phase == .listening || self.phase == .starting else { return }
@@ -1076,6 +1278,7 @@ final class ClassStore: ObservableObject {
                 self.realtime.sendText("{\"output_mode\":\"\(self.settings.outputMode.serverValue)\"}")
                 self.realtime.sendText("{\"translation_priority\":\"\(self.settings.translationPriority.rawValue)\"}")
                 self.realtime.sendText("{\"tone\":\"\(self.settings.toneStyle.rawValue)\"}")
+                if let sid = self.sessionId { self.beginRecorder(sid: sid) }
                 self.beginCapture()
             case .partial(_, let source, let target):
                 if self.partialCount <= 3 {
@@ -1087,7 +1290,7 @@ final class ClassStore: ObservableObject {
                                 refined: false, latencyMs: 0, at: Date())
                 self.draft = line
                 self.setStatus("正在识别…")
-            case .transcript(let seq, _, let source, let target, let latency, let speaker):
+            case .transcript(let seq, let key, let source, let target, let latency, let speaker):
                 if self.segmentCount <= 3 {
                     AppLog.write("ws: 收到定稿 seq=\(seq) 延迟=\(latency)ms「\(String(source.prefix(30)))」")
                 }
@@ -1097,9 +1300,11 @@ final class ClassStore: ObservableObject {
                     self.lines[index].target = target
                     self.lines[index].speaker = speaker
                 } else {
+                    // key 就是这段的 start_ms（VAD 已按时间轴起点偏移过）
                     self.lines.append(Line(id: seq, source: source, target: target,
                                            refined: false, latencyMs: latency, at: Date(),
-                                           streaming: true, speaker: speaker))
+                                           streaming: true, speaker: speaker,
+                                           startMs: key, endMs: self.recorder.nowMs))
                 }
                 self.setStatus("转录中 · \(self.lines.count) 句 · 上句 \(latency)ms")
             case .translationDelta(let seq, let delta):
@@ -1141,7 +1346,7 @@ final class ClassStore: ObservableObject {
     /// 把整节课压成一份带 YAML frontmatter 的 Markdown。
     /// 服务端是「分块抽取 → 全局合成」，一分钟的课也要十几秒，期间必须给可见反馈。
     func makeDigest() {
-        guard let sessionId, !lines.isEmpty, !digestBusy else { return }
+        guard let sessionId = currentSessionId, !lines.isEmpty, !digestBusy else { return }
         digestBusy = true
         digestError = nil
         digest = nil

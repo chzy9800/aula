@@ -811,6 +811,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                              speech: speechOutput)
     private lazy var captionPanel = CaptionPanel(style: captionStyle)
     private var listenHotKey: HotKey?
+    /// ⌥⌘1/2/3：在别的应用里（看课件、记 Notion）也能给刚说的那句打标记
+    private var markHotKeys: [HotKey] = []
     private var logItem: NSMenuItem!
     private var iconCancellables: Set<AnyCancellable> = []
     private var captionItem: NSMenuItem!
@@ -834,6 +836,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             exit(1)
+        }
+        if let index = launchArgs.firstIndex(of: "--probe-class-apple") {
+            // 整条上课链路自检：wav 按实时速度喂给 ClassStore（Apple 识别 + 录音 + 时间轴 + 入库）
+            let wav = launchArgs.count > index + 1 ? launchArgs[index + 1] : ""
+            let port = launchArgs.count > index + 2 ? Int(launchArgs[index + 2]) ?? 8791 : 8791
+            ClassAppleProbe.shared.run(wav: wav, port: port)
+            return
+        }
+        if let index = launchArgs.firstIndex(of: "--probe-recorder") {
+            // 录音自检：把 wav 当课堂音频喂给 ClassRecorder 两轮，核对文件时长与时间轴续接。
+            // 用法：aula --probe-recorder <16k 单声道 wav> <sidecar 地址>
+            let wav = launchArgs.count > index + 1 ? launchArgs[index + 1] : ""
+            let base = launchArgs.count > index + 2 ? launchArgs[index + 2] : "http://127.0.0.1:8780"
+            exit(runRecorderProbe(wav: wav, baseURL: base))
         }
         if let index = launchArgs.firstIndex(of: "--probe-apple-speech") {
             let path = launchArgs.count > index + 1 ? launchArgs[index + 1] : "/tmp/aula-probe/s1.wav"
@@ -893,6 +909,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         listenHotKey?.register()
 
+        let markKeys: [(Int, MarkKind)] = [(kVK_ANSI_1, .important), (kVK_ANSI_2, .confused), (kVK_ANSI_3, .exam)]
+        markHotKeys = markKeys.map { key, kind in
+            let hotKey = HotKey(keyCode: key, modifiers: HotKey.optionCommand) { [weak self] in
+                DispatchQueue.main.async { self?.classStore.toggleMark(kind) }
+            }
+            hotKey.onRegisterFailed = { message in AppLog.write("hotkey: ⌥⌘ 标记键注册失败 \(message)") }
+            hotKey.register()
+            return hotKey
+        }
+
         // 常驻类应用必须给首启反馈——菜单栏图标可能被折叠进「≫」，静默启动会像没打开。
         // 首启直接开上课界面：这是用户双击后真正想看的东西，服务状态窗退到菜单里。
         showClass(nil)
@@ -928,6 +954,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         // 全局热键要注销，否则同一个组合在下次启动前一直被占
         listenHotKey?.unregister()
+        markHotKeys.forEach { $0.unregister() }
         // 不能省也不能异步：不留 sidecar 孤儿进程占着端口和 SQLite
         sidecar.stopAndWait()
     }
@@ -1026,7 +1053,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             window.contentView = NSHostingView(rootView: ClassView(store: classStore, style: captionStyle, settings: settings, providerStore: providerStore,
                                           onOpenSettings: { [weak self] in self?.showSettings(nil) },
                                           onToggleCaptions: { [weak self] in self?.toggleCaptions(nil) },
-                                          onDiagnose: { [weak self] in self?.runAudioDiagnosis(nil) }))
+                                          onDiagnose: { [weak self] in self?.runAudioDiagnosis(nil) },
+                                          onOpenReview: { [weak self] id in self?.openReview(id) }))
             window.center()
             window.setFrameAutosaveName("aula.classWindow")     // 记住位置和大小
             classWindow = window
@@ -1056,6 +1084,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    /// 上课窗口 →「课后复习与 AI 分析」：转录库里选中这节课、直接看分析页
+    private func openReview(_ sessionId: String?) {
+        libraryStore.open(sessionId: sessionId, tab: .analysis)
+        showLibrary(nil)
+    }
+
     @objc private func showLibrary(_ sender: Any?) {
         if libraryWindow == nil {
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 520),
@@ -1063,11 +1097,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                   backing: .buffered, defer: false)
             window.title = "转录库"
             window.isReleasedWhenClosed = false
-            window.minSize = NSSize(width: 760, height: 480)
+            window.minSize = NSSize(width: 900, height: 560)
             window.contentView = NSHostingView(rootView: TranscriptLibraryView(
                 model: libraryStore, classStore: classStore,
                 onOpenClass: { [weak self] in self?.showClass(nil) }))
-            window.setContentSize(NSSize(width: 900, height: 600))
+            window.setContentSize(NSSize(width: 1080, height: 720))
             window.center()
             window.setFrameAutosaveName("aula.libraryWindow")
             libraryWindow = window
@@ -1199,5 +1233,104 @@ final class AulaApp {
         app.delegate = delegate
         app.setActivationPolicy(.accessory)  // 无 Dock 图标，常驻菜单栏
         app.run()
+    }
+}
+
+
+/// --probe-recorder：录两段，检查 m4a 能读、时长对、第二段接在第一段后面
+func runRecorderProbe(wav: String, baseURL: String) -> Int32 {
+    guard let file = try? AVAudioFile(forReading: URL(fileURLWithPath: wav), commonFormat: .pcmFormatInt16, interleaved: true),
+          let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)),
+          (try? file.read(into: buffer)) != nil, let channel = buffer.int16ChannelData,
+          file.processingFormat.sampleRate == 16000 else {
+        print("读不了 wav（要 16k 单声道）"); return 1
+    }
+    let samples = Array(UnsafeBufferPointer(start: channel[0], count: Int(buffer.frameLength)))
+    guard let session = Sidecar.post(baseURL + "/api/sessions", payload: ["title": "录音自检"]),
+          let sid = session["id"] as? String else { print("建课堂失败"); return 1 }
+    let recorder = ClassRecorder()
+    var paths: [String] = []
+    for round in 1...2 {
+        recorder.begin(sessionId: sid, baseURL: baseURL, save: true)
+        print("第 \(round) 段：时间轴起点 \(recorder.offsetMs)ms")
+        var i = 0
+        while i < samples.count {
+            let end = min(i + 1600, samples.count)
+            recorder.append(Array(samples[i..<end]))
+            i = end
+        }
+        print("  写完后 nowMs=\(recorder.nowMs)")
+        if let path = recorder.path { paths.append(path) }
+        recorder.finish()
+        Thread.sleep(forTimeInterval: 1.0)
+    }
+    var ok = true
+    for path in paths {
+        if let check = try? AVAudioFile(forReading: URL(fileURLWithPath: path)) {
+            let seconds = Double(check.length) / check.fileFormat.sampleRate
+            let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? Int) ?? 0
+            print(String(format: "  %@：%.2fs，%d KB", (path as NSString).lastPathComponent, seconds, size / 1024))
+            if abs(seconds - Double(samples.count) / 16000) > 0.3 { ok = false }
+        } else {
+            print("  读不回 \(path)"); ok = false
+        }
+    }
+    if let detail = Sidecar.getAny(baseURL + "/api/sessions/\(sid)") as? [String: Any] {
+        let recs = (detail["recordings"] as? [[String: Any]] ?? []).map { "\($0["offset_ms"] ?? 0)+\($0["duration_ms"] ?? 0)" }
+        print("服务端录音：\(recs)  timeline_end_ms=\(detail["timeline_end_ms"] ?? 0)")
+    }
+    _ = Sidecar.deleteAny(baseURL + "/api/sessions/\(sid)")
+    print(paths.allSatisfy { !FileManager.default.fileExists(atPath: $0) } ? "删课堂后录音已清理" : "删课堂后录音还在！")
+    print(ok ? "OK" : "FAIL")
+    return ok ? 0 : 1
+}
+
+
+final class ClassAppleProbe {
+    static let shared = ClassAppleProbe()
+    private var store: ClassStore?
+
+    func run(wav: String, port: Int) {
+        setbuf(stdout, nil)
+        guard let file = try? AVAudioFile(forReading: URL(fileURLWithPath: wav), commonFormat: .pcmFormatInt16, interleaved: true),
+              let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)),
+              (try? file.read(into: buffer)) != nil, let channel = buffer.int16ChannelData else { print("读不了 wav"); exit(1) }
+        let samples = Array(UnsafeBufferPointer(start: channel[0], count: Int(buffer.frameLength)))
+        let sidecar = Sidecar()
+        sidecar.attachForProbe(port: port)
+        let settings = AppSettings()
+        settings.engineKind = .apple
+        settings.autoDetectLanguage = false
+        settings.fixedLanguage = "es-ES"
+        settings.saveRecording = true
+        settings.newSessionEachStart = true
+        let store = ClassStore(sidecar: sidecar, settings: settings)
+        store.externalAudio = true
+        self.store = store
+        store.start()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            print("开始喂音频 \(samples.count / 16000)s，课堂 \(store.currentSessionId ?? "无")")
+            var offset = 0
+            Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { timer in
+                if offset < samples.count {
+                    let end = min(offset + 1600, samples.count)
+                    store.feedExternal(Array(samples[offset..<end]))
+                    offset = end
+                    return
+                }
+                timer.invalidate()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+                    store.stop()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+                        for line in store.lines {
+                            print(String(format: "#%d %6.2f–%6.2f  %@", line.id, Double(line.startMs) / 1000,
+                                         Double(line.endMs) / 1000, String(line.source.prefix(60))))
+                        }
+                        print("SID \(store.currentSessionId ?? "")")
+                        exit(0)
+                    }
+                }
+            }
+        }
     }
 }

@@ -14,6 +14,8 @@ final class VadSegmenter {
 
     let targetRate: Double = 16000
     let windowSamples = 320          // 20ms @16k
+    /// 时间轴起点：继续上次课堂时，这一轮的 0 对应整节课的第几毫秒
+    var baseMs: Double = 0
     let silenceMs: Double
     let minSpeechMs: Double
     let maxSegmentMs: Double
@@ -122,8 +124,8 @@ final class VadSegmenter {
         let keep = min(total, partialWindowSamples)
         let skip = total - keep
         let payload = chunk.suffix(keep)
-        let startMs = UInt32((Double(startSample + skip) / targetRate) * 1000)
-        let endMs = UInt32((Double(startSample + total) / targetRate) * 1000)
+        let startMs = UInt32(baseMs + (Double(startSample + skip) / targetRate) * 1000)
+        let endMs = UInt32(baseMs + (Double(startSample + total) / targetRate) * 1000)
         onPartial?(Self.frame(payload: payload, startMs: startMs, endMs: endMs, flags: 1))
     }
 
@@ -137,8 +139,8 @@ final class VadSegmenter {
         keep = min(keep, total)
         if total >= minSamples {
             let payload = chunk.prefix(keep)
-            let startMs = UInt32((Double(startSample) / targetRate) * 1000)
-            let endMs = UInt32((Double(startSample + keep) / targetRate) * 1000)
+            let startMs = UInt32(baseMs + (Double(startSample) / targetRate) * 1000)
+            let endMs = UInt32(baseMs + (Double(startSample + keep) / targetRate) * 1000)
             onSegment?(Self.frame(payload: payload, startMs: startMs, endMs: endMs, flags: 0))
         }
         speaking = false
