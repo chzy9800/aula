@@ -278,7 +278,9 @@ def analyze(
             # 一段都不能悄悄丢：有段失败就整体报错，已成功的段在缓存里，点重试只补失败的段
             raise LLMError("有 %d/%d 段没分析成功（%s），点重试会接着补，已完成的段不重做"
                            % (len(failed), chunks, failed[0]["_error"].splitlines()[0][:80]))
-        raw = _merge([_compact(p) for p in good], client, model, deadline, say, overview)
+        raw = _combine(good)
+        say("写整节课的标题和概述…")
+        raw.update(_headline(client, model, raw, deadline, say))
 
     # 「没听懂」的解答：合并时漏掉的，用分段里已经答过的补回来（按句号逐条补，不是只在全空时才补）
     have = set()
@@ -299,6 +301,70 @@ def analyze(
 
 def _compact(piece: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in piece.items() if v and k not in ("title", "overview")}
+
+
+# 长课各类条目的总上限：按段轮流取，保证每一段（每个话题）都有代表，不会只剩后半节
+COMBINE_CAPS = {"key_points": 24, "exam_points": 16, "difficulties": 12, "memory_points": 24,
+                "terms": 40, "flashcards": 30, "self_test": 12}
+
+HEADLINE_SYSTEM = """你是助教。用户给你一节长课按顺序的章节标题和要点标题。写出整节课的：
+{"title": "本节课主题（≤20 字，概括全部章节，不要只写其中一部分）", "overview": "2-3 句话：这节课依次讲了什么、主线是什么"}
+只输出 JSON。"""
+
+
+def _key(item: Dict[str, Any]) -> str:
+    text = str(item.get("point") or item.get("item") or item.get("term") or item.get("q")
+               or item.get("question") or item.get("text") or "")
+    return re.sub(r"\W+", "", text.lower())[:16]
+
+
+def _combine(pieces: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """长课：把各段结果按课堂顺序拼起来，不再让模型"合并挑重点"。
+    实测让模型合并 12 段时，会整块丢掉前半节和中间的话题（80 分钟课只剩后两章）。"""
+    out: Dict[str, Any] = {"outline": [], "confusions": [], "assignments": []}
+    for piece in pieces:
+        for key in ("outline", "confusions", "assignments"):
+            out[key].extend(x for x in (piece.get(key) or []) if isinstance(x, dict))
+    for key, cap in COMBINE_CAPS.items():
+        queues = [[x for x in (p.get(key) or []) if isinstance(x, dict)] for p in pieces]
+        chosen_by_piece: List[List[Dict[str, Any]]] = [[] for _ in pieces]
+        seen = set()
+        total = 0
+        progress = True
+        while total < cap and progress:          # 每段轮流取一条，保留各段内的原顺序
+            progress = False
+            for index, queue in enumerate(queues):
+                while queue:
+                    item = queue.pop(0)
+                    k = _key(item)
+                    if k and k in seen:
+                        continue
+                    seen.add(k)
+                    chosen_by_piece[index].append(item)
+                    total += 1
+                    progress = True
+                    break
+                if total >= cap:
+                    break
+        out[key] = [x for chosen in chosen_by_piece for x in chosen]
+    return out
+
+
+def _headline(client: LLMClient, model: Optional[str], combined: Dict[str, Any], deadline: float,
+              say: Callable[[str], None]) -> Dict[str, Any]:
+    chapters = "\n".join("- " + str(c.get("title") or "") for c in combined.get("outline") or [])
+    points = "\n".join("- " + str(k.get("point") or "") for k in combined.get("key_points") or [])
+    try:
+        result = client.chat_json([{"role": "system", "content": HEADLINE_SYSTEM},
+                                   {"role": "user", "content": "章节：\n%s\n\n要点：\n%s" % (chapters, points)}],
+                                  model=model, timeout=int(max(30, min(120, deadline - time.monotonic()))),
+                                  max_tokens=1500)
+        if isinstance(result, dict) and result.get("title"):
+            return {"title": result.get("title"), "overview": result.get("overview") or ""}
+    except LLMError as exc:
+        say("标题没写成（%s），用章节名代替" % str(exc)[:60])
+    titles = [str(c.get("title") or "") for c in combined.get("outline") or [] if c.get("title")]
+    return {"title": "、".join(titles[:3]) or "课堂分析", "overview": "本节课依次讲了：" + "；".join(titles) if titles else ""}
 
 
 def _merge(items: List[Dict[str, Any]], client: LLMClient, model: Optional[str], deadline: float,

@@ -91,6 +91,12 @@ class _ScriptedLLM:
     def chat_json(self, messages, **kwargs):
         system = messages[0]["content"]
         user = messages[1]["content"]
+        if "写出整节课" in system:
+            self.calls["final"] += 1
+            if self.fail_final > 0:
+                self.fail_final -= 1
+                raise LLMError("HTTP 502：上游不可用")
+            return {"title": "整课", "overview": "o"}
         if "分段抽取" in system:
             self.calls["chunk"] += 1
             first = int(user.split("#", 1)[1].split(" ", 1)[0])
@@ -121,34 +127,58 @@ def _no_sleep(monkeypatch):
     analysis._CHUNK_CACHE.clear()
 
 
-def test_long_class_merges_in_layers_without_truncation(monkeypatch):
+def test_long_class_covers_every_chunk(monkeypatch):
     _no_sleep(monkeypatch)
-    monkeypatch.setattr(analysis, "MERGE_BUDGET", 6000)  # 强制走分层合并
     llm = _ScriptedLLM()
     result = analysis.analyze(_long_utts(), [{"kind": "confused", "seq": 1, "at_ms": 0}], llm)
     assert llm.calls["chunk"] >= 8
-    assert llm.calls["part"] >= 1                     # 超长时先分层合并，不再截断
+    assert llm.calls["part"] == 0                     # 不再让模型合并挑重点（实测会丢整块话题）
+    assert len({kp["refs"][0] for kp in result["key_points"]}) == llm.calls["chunk"]   # 每段都有代表
     assert result["title"] == "整课"
-    # 合并结果里没有的「没听懂」解答，用分段里的补回来
     assert result["confusions"][0]["explain"] == "段内解答"
 
 
-def test_retry_after_merge_failure_reuses_chunks(monkeypatch):
+def test_headline_failure_does_not_lose_analysis(monkeypatch):
     _no_sleep(monkeypatch)
-    llm = _ScriptedLLM(fail_final=3)
+    result = analysis.analyze(_long_utts(), [], _ScriptedLLM(fail_final=5))
+    assert result["key_points"] and result["title"]
+
+
+def test_truncated_chunk_is_retried(monkeypatch):
+    _no_sleep(monkeypatch)
+
+    class Trunc(_ScriptedLLM):
+        n = 0
+
+        def chat_json(self, messages, **kwargs):
+            if "分段抽取" in messages[0]["content"] and Trunc.n == 0:
+                Trunc.n += 1
+                return {"title": "第一章", "start_seq": 1}      # 截断后抠出的内层小对象
+            return super().chat_json(messages, **kwargs)
+
+    llm = Trunc()
+    result = analysis.analyze(_long_utts(), [], llm)
+    assert len({kp["refs"][0] for kp in result["key_points"]}) == llm.calls["chunk"]
+
+
+def test_retry_reuses_cached_chunks(monkeypatch):
+    _no_sleep(monkeypatch)
+
+    class Flaky(_ScriptedLLM):
+        broken = True
+
+        def chat_json(self, messages, **kwargs):
+            if Flaky.broken and "分段抽取" in messages[0]["content"] and "#1 " in messages[1]["content"]:
+                raise LLMError("HTTP 502：上游不可用")
+            return super().chat_json(messages, **kwargs)
+
+    llm = Flaky()
     with pytest.raises(LLMError):
         analysis.analyze(_long_utts(), [], llm)
-    chunk_calls = llm.calls["chunk"]
-    result = analysis.analyze(_long_utts(), [], llm)       # 重试：分段走缓存
-    assert llm.calls["chunk"] == chunk_calls
-    assert result["title"] == "整课"
-
-
-def test_truncated_merge_is_retried_not_accepted(monkeypatch):
-    _no_sleep(monkeypatch)
-    llm = _ScriptedLLM(truncated_final=1)
-    result = analysis.analyze(_long_utts(), [], llm)
-    assert result["title"] == "整课" and result["key_points"]
+    before = llm.calls["chunk"]
+    Flaky.broken = False
+    analysis.analyze(_long_utts(), [], llm)            # 点重试：只补失败的那段
+    assert llm.calls["chunk"] == before + 1
 
 
 def test_failed_chunk_is_reported_not_dropped(monkeypatch):
