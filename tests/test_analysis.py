@@ -202,3 +202,10 @@ def test_cue_false_positives():
     assert "exam" in cues.tag_text("Esto entra en el examen parcial.")
     assert cues.strong_assignment("Para el viernes tenéis que entregar la práctica dos.")
     assert not cues.strong_assignment("La semana que viene seguimos con el tema.")
+
+
+def test_fold_outline_limits_chapters():
+    chapters = [{"title": "章%d" % i, "summary": "s", "start_seq": i * 10 + 1, "end_seq": i * 10 + 9} for i in range(40)]
+    folded = analysis._fold_outline(chapters, 12)
+    assert len(folded) == 12
+    assert folded[0]["start_seq"] == 1 and folded[-1]["end_seq"] == 399

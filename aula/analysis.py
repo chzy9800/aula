@@ -347,7 +347,29 @@ def _combine(pieces: List[Dict[str, Any]]) -> Dict[str, Any]:
                 if total >= cap:
                     break
         out[key] = [x for chosen in chosen_by_piece for x in chosen]
+    out["assignments"] = out["assignments"][:12]
+    out["outline"] = _fold_outline(out["outline"], 12)
     return out
+
+
+def _fold_outline(chapters: List[Dict[str, Any]], limit: int) -> List[Dict[str, Any]]:
+    """各段的章节拼起来会有几十章：把相邻、最短的两章并成一章，直到不超过 limit。"""
+    items = []
+    for c in chapters:
+        try:
+            items.append({"title": str(c.get("title") or ""), "summary": str(c.get("summary") or ""),
+                          "start_seq": int(c.get("start_seq")), "end_seq": int(c.get("end_seq") or c.get("start_seq"))})
+        except (TypeError, ValueError):
+            continue
+    items.sort(key=lambda c: c["start_seq"])
+    while len(items) > limit:
+        spans = [items[i + 1]["end_seq"] - items[i]["start_seq"] for i in range(len(items) - 1)]
+        i = spans.index(min(spans))
+        a, b = items[i], items[i + 1]
+        items[i:i + 2] = [{"title": (a["title"] + "、" + b["title"])[:24],
+                           "summary": (a["summary"] + " " + b["summary"]).strip()[:120],
+                           "start_seq": a["start_seq"], "end_seq": max(a["end_seq"], b["end_seq"])}]
+    return items
 
 
 def _headline(client: LLMClient, model: Optional[str], combined: Dict[str, Any], deadline: float,
