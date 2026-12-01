@@ -24,12 +24,18 @@ final class ClassPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     private var segments: [Segment] = []
+    private(set) var segmentSignature = ""
+
+    static func signature(_ items: [[String: Any]]) -> String {
+        items.map { "\($0["id"] ?? "")/\($0["duration_ms"] ?? "")/\($0["exists"] ?? "")" }.joined(separator: ",")
+    }
     private var index = 0
     private var player: AVAudioPlayer?
     private var timer: Timer?
 
     func load(_ items: [[String: Any]]) {
         stop()
+        segmentSignature = Self.signature(items)
         segments = items.compactMap { item -> Segment? in
             guard item["exists"] as? Bool ?? true,
                   let path = item["path"] as? String,
@@ -82,9 +88,17 @@ final class ClassPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
     }
 
+    /// 前进/后退：暂停时保持暂停（之前 play 先把 playing 置真，判断永远失效，一按就开始放）
     func skip(seconds: Double) {
-        play(atMs: currentMs + Int(seconds * 1000))
-        if !playing { player?.pause() }
+        seek(toMs: min(max(0, currentMs + Int(seconds * 1000)), max(0, totalMs - 500)))
+    }
+
+    /// 关窗口、开始上课时：停下但保留位置
+    func pausePlayback() {
+        guard playing else { return }
+        player?.pause()
+        playing = false
+        timer?.invalidate()
     }
 
     /// 拖进度条：只挪位置，不改变播放/暂停状态
@@ -289,6 +303,8 @@ final class ReviewStore: ObservableObject {
     }
 
     var hasAudio: Bool { player.available }
+    /// 老课堂（加时间轴之前录的）每句 start_ms 都是 0：显示句号，不显示一排 00:00
+    var hasTiming: Bool { lines.contains { $0.startMs > 0 } }
 
     func load(_ id: String?) {
         guard let id else {
@@ -304,6 +320,9 @@ final class ReviewStore: ObservableObject {
             flipped = []
             revealed = []
             playingSeq = nil
+            focusSeq = nil
+            hoveredSeq = nil
+            noteDraft = ""
             analysis = AnalysisDoc()
             analysisState = .none
             player.load([])
@@ -323,7 +342,10 @@ final class ReviewStore: ObservableObject {
                 guard let self, self.sessionId == id else { return }
                 self.lines = lines
                 self.marks = marks
-                if changed || !self.player.playing { self.player.load(recordings) }
+                // 同一节课重新载入（比如从菜单栏回到转录库）不要把播放位置清零；录音段变了才重装
+                if changed || self.player.segmentSignature != ClassPlayer.signature(recordings) {
+                    self.player.load(recordings)
+                }
                 self.loading = false
                 self.refreshAnalysis()
             }
@@ -335,6 +357,8 @@ final class ReviewStore: ObservableObject {
     /// 点时间 / 点引用：滚到那句；有录音就从那句前一点开始播
     func jump(to seq: Int, play: Bool = true) {
         focusSeq = seq
+        // 没有录音（老课堂、关了录音）：点引用就切到转写页看原句，不能点了没反应
+        if !hasAudio, tab != .transcript { tab = .transcript }
         guard play, hasAudio, let line = lines.first(where: { $0.id == seq }) else { return }
         player.play(atMs: max(0, line.startMs - 1000))   // 时间是估的，提前 1 秒起播不吞字
     }
@@ -584,6 +608,8 @@ struct TimeButton: View {
     let ms: Int
     var active = false
     var enabled = true
+    /// 没有时间轴时显示的替代文字（如「#12」）
+    var label: String? = nil
     let action: () -> Void
 
     var body: some View {
@@ -593,7 +619,7 @@ struct TimeButton: View {
                     Image(systemName: active ? "speaker.wave.2.fill" : "play.fill")
                         .font(.system(size: 7.5, weight: .bold))
                 }
-                Text(Timecode.label(ms)).font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                Text(label ?? Timecode.label(ms)).font(.system(size: 10.5, weight: .medium).monospacedDigit())
             }
             .foregroundStyle(active ? Color.white : Theme.teal)
             .padding(.horizontal, 6)
@@ -647,7 +673,8 @@ struct ReviewTranscript: View {
         let playing = review.playingSeq == line.id && review.player.playing
         let focused = review.focusSeq == line.id
         return HStack(alignment: .firstTextBaseline, spacing: 10) {
-            TimeButton(ms: line.startMs, active: playing, enabled: review.hasAudio) {
+            TimeButton(ms: line.startMs, active: playing, enabled: review.hasAudio,
+                       label: review.hasTiming ? nil : "#\(line.id)") {
                 review.jump(to: line.id)
             }
             .help(review.hasAudio ? "从这句开始播" : "这节课没有录音")

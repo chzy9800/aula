@@ -646,7 +646,7 @@ struct SettingsView: View {
             keyValue("应用路径", Bundle.main.bundlePath)
             keyValue("日志", AppLog.fileURL.path)
             divider
-            Text("上课：⌥⌘R 开始/停止 · ⌘1 上课界面 · ⌘2 字幕浮窗")
+            Text("上课：⌥⌘R 开始/停止 · ⌘1 重点 · ⌘2 没听懂 · ⌘3 考点 · ⌘J 笔记栏（别的应用里 ⌃⌥1/2/3）")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
         }

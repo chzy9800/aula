@@ -796,9 +796,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let captionStyle = CaptionStyle()
     private let speechOutput = SpeechOutput()
     private let settingsModel = SettingsModel()
-    private lazy var libraryStore = TranscriptLibraryStore(baseURL: { [weak self] in
-        self?.sidecar.baseURL ?? ""
-    })
+    private lazy var libraryStore = makeLibraryStore()
+
+    private func makeLibraryStore() -> TranscriptLibraryStore {
+        let store = TranscriptLibraryStore(baseURL: { [weak self] in self?.sidecar.baseURL ?? "" })
+        store.onDeleted = { [weak self] id in self?.classStore.forgetSession(id) }
+        return store
+    }
+
     private lazy var modelStore = ModelStore(baseURL: { [weak self] in
         self?.sidecar.baseURL ?? ""
     })
@@ -811,7 +816,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                              speech: speechOutput)
     private lazy var captionPanel = CaptionPanel(style: captionStyle)
     private var listenHotKey: HotKey?
-    /// ⌥⌘1/2/3：在别的应用里（看课件、记 Notion）也能给刚说的那句打标记
+    /// ⌃⌥1/2/3：听课时在别的应用里（看课件、记 Notion）也能给刚说的那句打标记
     private var markHotKeys: [HotKey] = []
     private var logItem: NSMenuItem!
     private var iconCancellables: Set<AnyCancellable> = []
@@ -909,15 +914,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         listenHotKey?.register()
 
+        // 全局标记键 ⌃⌥1/2/3：只在听课时占用。
+        // 之前是 ⌥⌘1/2/3 且常驻——那正是 Google Docs / Notion / Word 的「标题 1/2/3」，整台 Mac 上都被抢走了。
         let markKeys: [(Int, MarkKind)] = [(kVK_ANSI_1, .important), (kVK_ANSI_2, .confused), (kVK_ANSI_3, .exam)]
         markHotKeys = markKeys.map { key, kind in
-            let hotKey = HotKey(keyCode: key, modifiers: HotKey.optionCommand) { [weak self] in
-                DispatchQueue.main.async { self?.classStore.toggleMark(kind) }
+            let hotKey = HotKey(keyCode: key, modifiers: controlKey | optionKey) { [weak self] in
+                DispatchQueue.main.async { self?.classStore.markFromAnywhere(kind) }
             }
-            hotKey.onRegisterFailed = { message in AppLog.write("hotkey: ⌥⌘ 标记键注册失败 \(message)") }
-            hotKey.register()
+            hotKey.onRegisterFailed = { message in AppLog.write("hotkey: ⌃⌥ 标记键注册失败 \(message)") }
             return hotKey
         }
+        classStore.$phase
+            .receive(on: RunLoop.main)
+            .sink { [weak self] phase in
+                guard let self else { return }
+                let live = phase == .listening || phase == .starting
+                self.markHotKeys.forEach { if live { $0.register() } else { $0.unregister() } }
+                // 开始听课时，转录库里还在放的录音停下（否则会被录进新课）
+                if live { self.libraryStore.review.player.pausePlayback() }
+            }
+            .store(in: &iconCancellables)
+        classStore.onGlobalFeedback = { [weak self] kind, text in
+            // 在 aula 里按的有界面上的提示；人在别的应用里才弹屏幕顶部的小提示
+            guard !NSApp.isActive else { return }
+            self?.markHUD.show(kind: kind, text: text)
+        }
+        installMainMenu()
 
         // 常驻类应用必须给首启反馈——菜单栏图标可能被折叠进「≫」，静默启动会像没打开。
         // 首启直接开上课界面：这是用户双击后真正想看的东西，服务状态窗退到菜单里。
@@ -952,6 +974,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // 听课中退出（⌘Q、关机、pkill）：录音要同步收尾，不然这段 m4a 打不开
+        classStore.shutdown()
         // 全局热键要注销，否则同一个组合在下次启动前一直被占
         listenHotKey?.unregister()
         markHotKeys.forEach { $0.unregister() }
@@ -1084,6 +1108,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    /// 应用菜单 + 编辑菜单。aula 是菜单栏应用，之前没有主菜单——
+    /// 结果笔记框里 ⌘V 粘贴、⌘C 复制、⌘Z 撤销、⌘A 全选全都不起作用（这些键靠「编辑」菜单分发）。
+    private func installMainMenu() {
+        let main = NSMenu()
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu(title: "aula")
+        appMenu.addItem(withTitle: "关于 aula", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "设置…", action: #selector(showSettings(_:)), keyEquivalent: ",").target = self
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "隐藏 aula", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "退出 aula", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = appMenu
+        main.addItem(appItem)
+
+        let editItem = NSMenuItem()
+        let edit = NSMenu(title: "编辑")
+        edit.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = edit.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = edit
+        main.addItem(editItem)
+
+        let windowItem = NSMenuItem()
+        let window = NSMenu(title: "窗口")
+        window.addItem(withTitle: "关闭", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        window.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowItem.submenu = window
+        main.addItem(windowItem)
+        NSApp.mainMenu = main
+        NSApp.windowsMenu = window
+    }
+
+    /// 全局标记的提示窗（屏幕顶部，不抢焦点）
+    private lazy var markHUD = MarkHUD()
+
     /// 上课窗口 →「课后复习与 AI 分析」：转录库里选中这节课、直接看分析页
     private func openReview(_ sessionId: String?) {
         libraryStore.open(sessionId: sessionId, tab: .analysis)
@@ -1104,6 +1169,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             window.setContentSize(NSSize(width: 1080, height: 720))
             window.center()
             window.setFrameAutosaveName("aula.libraryWindow")
+            // 关掉转录库窗口时录音也停：之前关了窗口还在放，找不到地方停
+            NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
+                self?.libraryStore.review.player.pausePlayback()
+            }
             libraryWindow = window
         }
         libraryWindow?.makeKeyAndOrderFront(nil)
@@ -1249,6 +1318,7 @@ func runRecorderProbe(wav: String, baseURL: String) -> Int32 {
     guard let session = Sidecar.post(baseURL + "/api/sessions", payload: ["title": "录音自检"]),
           let sid = session["id"] as? String else { print("建课堂失败"); return 1 }
     let recorder = ClassRecorder()
+    ClassRecorder.segmentSamples = 16000 * 4      // 自检时 4 秒一段，验证切段续接
     var paths: [String] = []
     for round in 1...2 {
         recorder.begin(sessionId: sid, baseURL: baseURL, save: true)
@@ -1260,25 +1330,33 @@ func runRecorderProbe(wav: String, baseURL: String) -> Int32 {
             i = end
         }
         print("  写完后 nowMs=\(recorder.nowMs)")
-        if let path = recorder.path { paths.append(path) }
-        recorder.finish()
-        Thread.sleep(forTimeInterval: 1.0)
+        recorder.finish(wait: true)
     }
     var ok = true
-    for path in paths {
+    var total = 0.0
+    var expectedOffset = 0
+    let detail = Sidecar.getAny(baseURL + "/api/sessions/\(sid)") as? [String: Any]
+    let recs = detail?["recordings"] as? [[String: Any]] ?? []
+    for rec in recs {
+        let path = rec["path"] as? String ?? ""
+        paths.append(path)
+        let offset = rec["offset_ms"] as? Int ?? -1
+        let duration = rec["duration_ms"] as? Int ?? 0
         if let check = try? AVAudioFile(forReading: URL(fileURLWithPath: path)) {
             let seconds = Double(check.length) / check.fileFormat.sampleRate
-            let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? Int) ?? 0
-            print(String(format: "  %@：%.2fs，%d KB", (path as NSString).lastPathComponent, seconds, size / 1024))
-            if abs(seconds - Double(samples.count) / 16000) > 0.3 { ok = false }
+            total += seconds
+            print(String(format: "  %@：起点 %dms 时长 %dms，文件 %.2fs", (path as NSString).lastPathComponent, offset, duration, seconds))
+            if abs(seconds * 1000 - Double(duration)) > 150 { ok = false; print("    时长对不上") }
         } else {
             print("  读不回 \(path)"); ok = false
         }
+        if abs(offset - expectedOffset) > 5 { ok = false; print("    起点不连续：应为 \(expectedOffset)") }
+        expectedOffset = offset + duration
     }
-    if let detail = Sidecar.getAny(baseURL + "/api/sessions/\(sid)") as? [String: Any] {
-        let recs = (detail["recordings"] as? [[String: Any]] ?? []).map { "\($0["offset_ms"] ?? 0)+\($0["duration_ms"] ?? 0)" }
-        print("服务端录音：\(recs)  timeline_end_ms=\(detail["timeline_end_ms"] ?? 0)")
-    }
+    let expected = 2 * Double(samples.count) / 16000
+    print(String(format: "共 %d 段，合计 %.2fs（应为 %.2fs），timeline_end_ms=%@", recs.count, total, expected,
+                 "\(detail?["timeline_end_ms"] ?? 0)"))
+    if abs(total - expected) > 0.5 || recs.count < 4 { ok = false }
     _ = Sidecar.deleteAny(baseURL + "/api/sessions/\(sid)")
     print(paths.allSatisfy { !FileManager.default.fileExists(atPath: $0) } ? "删课堂后录音已清理" : "删课堂后录音还在！")
     print(ok ? "OK" : "FAIL")
@@ -1332,5 +1410,59 @@ final class ClassAppleProbe {
                 }
             }
         }
+    }
+}
+
+
+/// 全局标记的小提示：人在 Zoom / 浏览器 / Notion 里按 ⌃⌥1/2/3，看不到 aula 的窗口，
+/// 屏幕顶部冒一下「已标重点 · 那句话」，1.4 秒后淡出。不抢焦点、不挡点击。
+final class MarkHUD {
+    private var panel: NSPanel?
+    private var hideWork: DispatchWorkItem?
+
+    func show(kind: MarkKind, text: String) {
+        let panel = self.panel ?? makePanel()
+        self.panel = panel
+        let view = HStack(spacing: 8) {
+            Image(systemName: kind.icon).foregroundStyle(kind.color)
+            Text(text).lineLimit(1)
+        }
+        .font(.system(size: 13, weight: .medium))
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
+        .background(Capsule(style: .continuous).fill(.regularMaterial))
+        .overlay(Capsule(style: .continuous).strokeBorder(Color.primary.opacity(0.08)))
+        .fixedSize()
+        let hosting = NSHostingView(rootView: view)
+        let size = hosting.fittingSize
+        panel.contentView = hosting
+        if let screen = NSScreen.main {
+            let frame = screen.visibleFrame
+            panel.setFrame(NSRect(x: frame.midX - size.width / 2, y: frame.maxY - size.height - 14,
+                                  width: size.width, height: size.height), display: true)
+        }
+        panel.alphaValue = 1
+        panel.orderFrontRegardless()
+        hideWork?.cancel()
+        let work = DispatchWorkItem { [weak panel] in
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.25
+                panel?.animator().alphaValue = 0
+            } completionHandler: { panel?.orderOut(nil) }
+        }
+        hideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4, execute: work)
+    }
+
+    private func makePanel() -> NSPanel {
+        let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+        panel.level = .statusBar
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.ignoresMouseEvents = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        return panel
     }
 }

@@ -161,7 +161,11 @@ final class TranscriptLibraryStore: ObservableObject {
         delete(session.id)
     }
 
+    /// 删课堂时通知上课界面（正在用这节课就忘掉它）
+    var onDeleted: ((String) -> Void)?
+
     func delete(_ id: String) {
+        onDeleted?(id)
         let url = baseURL() + "/api/sessions/\(id)"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             _ = Sidecar.deleteAny(url)
@@ -189,6 +193,15 @@ final class TranscriptLibraryStore: ObservableObject {
 
     /// 在应用内继续这节课（把它的句子载回上课界面）
     func resume(_ session: SavedSession, into store: ClassStore) {
+        // 正在上课时双击了别的课：先问一句，不能不吭声就把正在上的课停掉
+        if store.canStop {
+            let alert = NSAlert()
+            alert.messageText = "正在听课，要停下来换到「\(session.title)」吗？"
+            alert.informativeText = "现在这节课到目前为止的内容都已保存。"
+            alert.addButton(withTitle: "停下并切换")
+            alert.addButton(withTitle: "取消")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
         store.resume(sessionID: session.id, title: session.title)
     }
 }

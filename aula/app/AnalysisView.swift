@@ -94,11 +94,30 @@ struct AnalysisPane: View {
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 420)
                 .textSelection(.enabled)
-            Text("多半是模型额度用完或网关没起来，在设置 → 翻译里换一个模型再试。")
-                .font(.system(size: 11)).foregroundStyle(.tertiary)
+            Text(Self.advice(for: message))
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 420)
             Button("重试") { review.startAnalysis() }.controlSize(.small)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// 把原始错误翻成学生看得懂、知道怎么办的话
+    static func advice(for message: String) -> String {
+        let lower = message.lowercased()
+        if lower.contains("无法连接") || lower.contains("connection") || lower.contains("上游不可用")
+            || lower.contains("502") || lower.contains("503") || lower.contains("refused") {
+            return "AI 分析要用电脑上的大模型网关（WorkBuddy）。它现在没开或暂时连不上：打开 WorkBuddy，等一会儿再点「重试」。已经分析好的段落会保留，不用从头再来。"
+        }
+        if lower.contains("429") || lower.contains("限流") || lower.contains("额度") || lower.contains("quota") {
+            return "模型额度暂时用完或请求太频繁，过几分钟再点「重试」。"
+        }
+        if lower.contains("超时") || lower.contains("timeout") {
+            return "模型响应太慢超时了，稍后点「重试」；已经分析好的段落会保留。"
+        }
+        return "可以点「重试」再来一次；还不行的话把上面这行错误发给开发者。"
     }
 
     // MARK: 结果
@@ -195,7 +214,8 @@ struct AnalysisPane: View {
     private func refs(_ seqs: [Int]) -> some View {
         HStack(spacing: 4) {
             ForEach(Array(seqs.prefix(4)), id: \.self) { seq in
-                TimeButton(ms: review.startMs(of: seq), enabled: review.hasAudio) {
+                TimeButton(ms: review.startMs(of: seq), enabled: review.hasAudio,
+                           label: review.hasTiming ? nil : "#\(seq)") {
                     review.jump(to: seq)
                 }
                 .help(review.text(of: seq))

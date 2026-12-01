@@ -41,6 +41,25 @@ struct ClassView: View {
                 controlBar
                     .padding(.horizontal, 22)
                     .padding(.bottom, 18)
+                if let warning = store.translationWarning {
+                    VStack {
+                        Label(warning, systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Color(nsColor: .systemOrange))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(.regularMaterial))
+                            .padding(.horizontal, 22)
+                            .padding(.top, 10)
+                        Spacer()
+                    }
+                    .transition(.opacity)
+                }
+                if store.justFinished, store.phase == .idle, !store.lines.isEmpty, store.markToast == nil {
+                    finishedBanner
+                        .padding(.bottom, 74)
+                        .transition(Motion.reduced ? .opacity : .opacity.combined(with: .offset(y: 8)))
+                }
                 if let toast = store.markToast {
                     Text(toast)
                         .font(.system(size: 11.5, weight: .medium))
@@ -95,6 +114,36 @@ struct ClassView: View {
         .accessibilityHidden(true)
     }
 
+    /// 下课后的提示：这节课多少句、标了几处，一键去复习和 AI 分析（之前这个入口藏在「更多」里）
+    private var finishedBanner: some View {
+        let flagged = store.marks.filter { $0.kind != .note }.count
+        return HStack(spacing: 10) {
+            Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.teal)
+            Text("这节课 \(store.lines.count) 句" + (flagged > 0 ? " · 标记 \(flagged) 处" : ""))
+                .font(.system(size: 12, weight: .medium))
+            Button {
+                store.justFinished = false
+                onOpenReview(store.currentSessionId)
+            } label: {
+                Text("课后复习与 AI 分析").font(.system(size: 12, weight: .semibold))
+            }
+            .buttonStyle(PillButtonStyle(fill: Theme.teal, horizontal: 12, vertical: 5))
+            Button {
+                store.justFinished = false
+            } label: {
+                Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("关掉提示")
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 10)
+        .padding(.vertical, 7)
+        .background(Capsule(style: .continuous).fill(.regularMaterial)
+            .shadow(color: .black.opacity(0.10), radius: 10, y: 3))
+        .overlay(Capsule(style: .continuous).strokeBorder(Color.primary.opacity(0.07)))
+    }
+
     /// 听课中音源不能换：控制条上那一格换成三个标记按钮
     private var markButtons: some View {
         HStack(spacing: 2) {
@@ -110,7 +159,7 @@ struct ClassView: View {
                         .contentShape(Capsule())
                 }
                 .buttonStyle(QuietButtonStyle())
-                .help("把最新一句标为「\(kind.label)」（⌘\(kind.shortcut.map(String.init) ?? "")，全局 ⌥⌘\(kind.shortcut.map(String.init) ?? "")）")
+                .help("把最新一句标为「\(kind.label)」（⌘\(kind.shortcut.map(String.init) ?? "")，在别的应用里 ⌃⌥\(kind.shortcut.map(String.init) ?? "")）")
             }
         }
         .padding(3)
@@ -331,7 +380,7 @@ struct ClassView: View {
     /// 后者必须可见——让人知道"这句没翻"而不是以为界面卡了。
     private func displayTarget(_ line: ClassStore.Line) -> String {
         if !line.target.isEmpty { return line.target }
-        return line.streaming ? "…" : "（未译：原文识别不清）"
+        return line.streaming ? "…" : "（这句没译出来）"
     }
 
     private func scrollToBottom(_ proxy: ScrollViewProxy) {
@@ -503,9 +552,9 @@ struct ClassView: View {
             AudioBars()
             Text(store.phase == .starting ? "正在启动…" : "正在聆听")
                 .font(.system(size: 26, weight: .semibold))
-            Text(store.phase == .starting
+            Text(store.engineNotice ?? (store.phase == .starting
                  ? "马上就好"
-                 : "\(store.sourceKind.label) · 老师一开口，字幕和译文就会出现在这里")
+                 : "\(store.sourceKind.label) · 老师一开口，字幕和译文就会出现在这里"))
                 .font(.system(size: 12.5))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -562,7 +611,13 @@ struct ClassView: View {
 
     private var serviceHint: String? {
         if store.phase == .failed { return store.lastError.isEmpty ? nil : store.lastError }
-        if !store.canStart && store.lines.isEmpty && !store.serviceReady { return "服务正在启动，稍等一下…" }
+        if !store.canStart && store.lines.isEmpty && !store.serviceReady {
+            // 服务真起不来时说实话，不要一直显示「正在启动」
+            if store.serviceStatus.hasPrefix("服务异常") || store.serviceStatus == "服务未启动" {
+                return store.serviceStatus + "。退出 aula 再打开试试；还不行就点菜单栏 aula 图标看服务日志"
+            }
+            return "服务正在启动，稍等一下…"
+        }
         return nil
     }
 

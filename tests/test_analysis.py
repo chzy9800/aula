@@ -68,3 +68,107 @@ def test_render_line_shows_labels_and_notes():
     line = analysis.render_line(_utts()[2], signals[3])
     assert line.startswith("#3 [01:00] {考试提示，我标考点}")
     assert "笔记：重点背" in line
+
+
+# —— 长课：分段、分层合并、重试 ——
+
+import json as _json
+
+import pytest
+
+from aula.llm import LLMError
+
+
+class _ScriptedLLM:
+    """按提示词区分分段 / 部分合并 / 最终合并，可设定前几次合并失败。"""
+    model = "fake"
+
+    def __init__(self, fail_final=0, truncated_final=0):
+        self.calls = {"chunk": 0, "part": 0, "final": 0}
+        self.fail_final = fail_final
+        self.truncated_final = truncated_final
+
+    def chat_json(self, messages, **kwargs):
+        system = messages[0]["content"]
+        user = messages[1]["content"]
+        if "分段抽取" in system:
+            self.calls["chunk"] += 1
+            first = int(user.split("#", 1)[1].split(" ", 1)[0])
+            return {"key_points": [{"point": "段%d" % first, "detail": "x" * 1500, "level": "core", "refs": [first]}],
+                    "confusions": [{"seq": first, "teacher_said": "t", "explain": "段内解答"}] if first == 1 else []}
+        if "相邻几段" in system:
+            self.calls["part"] += 1
+            items = _json.loads(user)
+            return {"key_points": [kp for it in items for kp in it.get("key_points", [])][:12]}
+        self.calls["final"] += 1
+        if self.fail_final > 0:
+            self.fail_final -= 1
+            raise LLMError("HTTP 502：上游不可用")
+        if self.truncated_final > 0:
+            self.truncated_final -= 1
+            return {"title": "第一章", "start_seq": 1}          # 截断后抠出来的内层小对象
+        return {"title": "整课", "overview": "o", "key_points": [{"point": "合并", "detail": "d", "refs": [1]}],
+                "confusions": []}
+
+
+def _long_utts(n=900):
+    return [{"seq": i + 1, "source": "Frase número %d sobre la economía y el mercado de trabajo en España." % (i + 1),
+             "target": "第%d句" % (i + 1), "start_ms": i * 6000} for i in range(n)]
+
+
+def _no_sleep(monkeypatch):
+    monkeypatch.setattr(analysis.time, "sleep", lambda s: None)
+    analysis._CHUNK_CACHE.clear()
+
+
+def test_long_class_merges_in_layers_without_truncation(monkeypatch):
+    _no_sleep(monkeypatch)
+    monkeypatch.setattr(analysis, "MERGE_BUDGET", 6000)  # 强制走分层合并
+    llm = _ScriptedLLM()
+    result = analysis.analyze(_long_utts(), [{"kind": "confused", "seq": 1, "at_ms": 0}], llm)
+    assert llm.calls["chunk"] >= 8
+    assert llm.calls["part"] >= 1                     # 超长时先分层合并，不再截断
+    assert result["title"] == "整课"
+    # 合并结果里没有的「没听懂」解答，用分段里的补回来
+    assert result["confusions"][0]["explain"] == "段内解答"
+
+
+def test_retry_after_merge_failure_reuses_chunks(monkeypatch):
+    _no_sleep(monkeypatch)
+    llm = _ScriptedLLM(fail_final=3)
+    with pytest.raises(LLMError):
+        analysis.analyze(_long_utts(), [], llm)
+    chunk_calls = llm.calls["chunk"]
+    result = analysis.analyze(_long_utts(), [], llm)       # 重试：分段走缓存
+    assert llm.calls["chunk"] == chunk_calls
+    assert result["title"] == "整课"
+
+
+def test_truncated_merge_is_retried_not_accepted(monkeypatch):
+    _no_sleep(monkeypatch)
+    llm = _ScriptedLLM(truncated_final=1)
+    result = analysis.analyze(_long_utts(), [], llm)
+    assert result["title"] == "整课" and result["key_points"]
+
+
+def test_failed_chunk_is_reported_not_dropped(monkeypatch):
+    _no_sleep(monkeypatch)
+
+    class Flaky(_ScriptedLLM):
+        def chat_json(self, messages, **kwargs):
+            if "分段抽取" in messages[0]["content"] and "#1 " in messages[1]["content"]:
+                raise LLMError("模型网关连接中断：RemoteDisconnected")
+            return super().chat_json(messages, **kwargs)
+
+    with pytest.raises(LLMError, match="段没分析成功"):
+        analysis.analyze(_long_utts(), [], Flaky())
+
+
+def test_cue_false_positives():
+    for text in ["Al final del tema veremos el equilibrio.", "Hacemos una prueba con estos datos.",
+                 "Es una evaluación de riesgos.", "En la práctica, las empresas no hacen esto.",
+                 "La tarea del Estado es redistribuir.", "due to the crisis", "这道题我们来看一下"]:
+        assert cues.tag_text(text) == [], text
+    assert "exam" in cues.tag_text("Esto entra en el examen parcial.")
+    assert cues.strong_assignment("Para el viernes tenéis que entregar la práctica dos.")
+    assert not cues.strong_assignment("La semana que viene seguimos con el tema.")

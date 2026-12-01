@@ -374,7 +374,8 @@ def create_app(settings: Optional[config.Settings] = None) -> FastAPI:
         db_path = _require_session(session_id)
         folder = _audio_root() / session_id
         folder.mkdir(parents=True, exist_ok=True)
-        offset = store.timeline_end_ms(db_path, session_id)
+        # 客户端按自己的样本数切段时会给出精确起点；不给就接在这节课时间轴末尾
+        offset = int(payload["offset_ms"]) if payload.get("offset_ms") is not None else store.timeline_end_ms(db_path, session_id)
         ext = str(payload.get("ext") or "m4a").strip(".") or "m4a"
         index = len(store.list_recordings(db_path, session_id)) + 1
         path = folder / ("%02d-%d.%s" % (index, offset // 1000, ext))

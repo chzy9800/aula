@@ -34,7 +34,8 @@ final class CaptionPanel: NSObject, NSWindowDelegate {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
-        panel.collectionBehavior = [.canJoinAllSpaces, .ignoresCycle]
+        // .fullScreenAuxiliary：Zoom / Teams / 浏览器全屏时字幕也能浮在上面（之前一全屏字幕就没了）
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.isMovableByWindowBackground = true
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false

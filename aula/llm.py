@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import socket
 import time
@@ -118,6 +119,9 @@ class LLMClient:
                 last_error = LLMError("无法连接 %s：%s" % (self.endpoint, exc.reason))
             except socket.timeout:
                 last_error = LLMError("模型接口超时（%ss）" % (timeout or self.timeout))
+            except (ConnectionError, http.client.HTTPException, OSError) as exc:
+                # 网关中途断开（RemoteDisconnected / ConnectionResetError）：之前没接住，原样抛到界面上是一串英文
+                last_error = LLMError("模型网关连接中断：%s" % (exc.__class__.__name__))
             if attempt < self.retries:
                 time.sleep(1.5 * (attempt + 1))
         raise last_error or LLMError("未知错误")

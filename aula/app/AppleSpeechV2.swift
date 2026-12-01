@@ -69,7 +69,8 @@ final class AppleSpeechV2 {
     var contextualStrings: [String]?
 
     /// 预约语言 + 确认模型已装（没装就下载，Apple 官方语音模型，和 AirTranslate 首次用时一样）
-    static func prepareAssets(locale: Locale, transcriber: SpeechTranscriber) async {
+    static func prepareAssets(locale: Locale, transcriber: SpeechTranscriber,
+                              status: ((String?) -> Void)? = nil) async {
         do {
             let reserved = try await AssetInventory.reserve(locale: locale)
             AppLog.write("speech-v2: 预约语言 \(locale.identifier) → \(reserved)")
@@ -82,11 +83,15 @@ final class AppleSpeechV2 {
         do {
             if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
                 AppLog.write("speech-v2: 正在下载语音模型…")
+                let name = SpokenLanguage.find(locale.identifier.replacingOccurrences(of: "_", with: "-"))?.name ?? locale.identifier
+                status?("第一次用要下载\(name)语音模型（几分钟，要联网）。声音先存着，下载完马上补出字幕")
                 try await request.downloadAndInstall()
+                status?(nil)
             }
             AppLog.write("speech-v2: 模型状态 \(await AssetInventory.status(forModules: [transcriber]))")
         } catch {
             AppLog.write("speech-v2: 模型下载失败 \(error.localizedDescription)")
+            status?("语音模型下载失败：\(error.localizedDescription)。检查网络后停止再开始")
         }
     }
 
@@ -136,7 +141,8 @@ final class AppleSpeechV2 {
             for (language, transcriber) in zip(languages, transcribers) {
                 await Self.prepareAssets(
                     locale: Locale(identifier: language.id.replacingOccurrences(of: "-", with: "_")),
-                    transcriber: transcriber)
+                    transcriber: transcriber,
+                    status: { text in DispatchQueue.main.async { self.onStatus?(text) } })
             }
             if let contextual = self.contextualStrings, !contextual.isEmpty {
                 let context = AnalysisContext()
@@ -150,7 +156,10 @@ final class AppleSpeechV2 {
             AppLog.write("speech-v2: 输入格式 \(format)")
 
             let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .unbounded)
-            await MainActor.run { self.continuation = continuation }
+            await MainActor.run {
+                self.continuation = continuation
+                self.flushPending()
+            }
             do {
                 try await analyzer.start(inputSequence: stream)
             } catch {
@@ -394,6 +403,27 @@ final class AppleSpeechV2 {
 
     /// 喂 16kHz 单声道 Int16 PCM。
     /// 识别器要的格式实测就是 16k/1ch/Int16，格式一致时直接投，不再 Int16→Float→Int16 来回转。
+    /// 识别器还没就绪（第一次用在下载语音模型）时收到的声音：先存着，就绪后补喂，不丢开头
+    var onStatus: ((String?) -> Void)?
+    private let pendingLock = NSLock()
+    private var pending: [Int16] = []
+    private static let pendingLimit = 16000 * 600      // 最多存 10 分钟
+
+    private func flushPending() {
+        pendingLock.lock()
+        let backlog = pending
+        pending = []
+        pendingLock.unlock()
+        guard !backlog.isEmpty else { return }
+        AppLog.write("speech-v2: 识别器就绪，补喂开头 \(backlog.count / 16000)s 的声音")
+        var index = 0
+        while index < backlog.count {
+            let end = min(index + 16000, backlog.count)
+            feed(int16: Array(backlog[index..<end]))
+            index = end
+        }
+    }
+
     func feed(int16 samples: [Int16]) {
         if lockWhenConfident, !samples.isEmpty {
             var energy: Double = 0
@@ -402,9 +432,13 @@ final class AppleSpeechV2 {
             let seconds = Double(samples.count) / 16000
             DispatchQueue.main.async { [weak self] in self?.noteAudio(seconds: seconds, voiced: rms > 600) }
         }
-        guard !samples.isEmpty,
-              let target = targetFormat,
-              let continuation else { return }
+        guard !samples.isEmpty else { return }
+        guard let target = targetFormat, let continuation else {
+            pendingLock.lock()
+            if pending.count < Self.pendingLimit { pending.append(contentsOf: samples) }
+            pendingLock.unlock()
+            return
+        }
 
         let source = AVAudioFormat(commonFormat: .pcmFormatInt16,
                                    sampleRate: 16000, channels: 1, interleaved: true)!

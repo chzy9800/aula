@@ -32,17 +32,23 @@ from typing import Any, Dict, Iterable, List
 
 CUES: Dict[str, Dict[str, List[str]]] = {
     "exam": {
-        "es": [r"\bexamen(es)?\b", r"\bva a caer\b", r"\bvan a caer\b", r"\bcae en el\b", r"\bentra(n)? en el examen\b",
-               r"\bentra para\b", r"\bpregunta de examen\b", r"\bparcial(es)?\b", r"\bevaluaci[oó]n\b", r"\bevaluable\b",
-               r"\bpuntu(a|an|ar)\b", r"\bnota final\b", r"\bprueba\b", r"\bos lo voy a preguntar\b", r"\bos voy a preguntar\b",
+        # 注意：所有语言的规则对每句都跑（课里常夹外语），所以不收在别的语言里是常用词的写法：
+        # 英语 final 会命中西语「al final」，西语 prueba/parcial/evaluación 平时也常说，法语 noté、意语 verifica 同理。
+        "es": [r"\bexamen(es)?\b", r"\bva a caer\b", r"\bvan a caer\b", r"\bcae en el examen\b", r"\bentra(n)? en el examen\b",
+               r"\bentra para el (examen|parcial|final)\b", r"\bpregunta de examen\b", r"\b(el|un|del|al|en el|para el) parcial\b",
+               r"\bexamen parcial\b", r"\bevaluaci[oó]n (continua|final)\b", r"\bes evaluable\b",
+               r"\bcuenta para la nota\b", r"\bnota final\b", r"\bprueba (escrita|final|parcial|de evaluaci[oó]n)\b",
+               r"\bos lo voy a preguntar\b", r"\bos voy a preguntar\b", r"\btipo test\b",
                r"\bte lo pueden preguntar\b", r"\bsuele caer\b", r"\bcay[oó] el a[nñ]o pasado\b"],
-        "en": [r"\bexams?\b", r"\bmidterms?\b", r"\bfinals?\b", r"\bquiz(zes)?\b", r"\bon the test\b", r"\bwill be tested\b",
-               r"\bwill come up\b", r"\bgraded\b", r"\bassessment\b", r"\bi will ask\b", r"\byou will be asked\b"],
-        "it": [r"\besam[ei]\b", r"\bverifica\b", r"\bcompito\b", r"\bva all'esame\b", r"\bchieder[oò]\b"],
-        "fr": [r"\bexamens?\b", r"\bpartiels?\b", r"\bcontr[oô]le\b", r"\btomber? (à|a) l'examen\b", r"\bnot[ée]\b"],
-        "de": [r"\bprüfung(en)?\b", r"\bklausur(en)?\b", r"\btest\b", r"\bkommt dran\b", r"\bprüfungsrelevant\b"],
-        "pt": [r"\bprova(s)?\b", r"\bexame(s)?\b", r"\bavalia[cç][aã]o\b", r"\bvai cair\b"],
-        "zh": ["考试", "考点", "会考", "要考", "必考", "期末", "期中", "测验", "考到", "出题", "这道题", "打分"],
+        "en": [r"\bexams?\b", r"\bmidterms?\b", r"\bfinal exams?\b", r"\bthe finals\b", r"\bquiz(zes)?\b", r"\bon the test\b",
+               r"\bwill be tested\b", r"\bwill be on the (exam|test|quiz)\b", r"\bi will ask (you )?(this|that)\b",
+               r"\byou will be asked\b"],
+        "it": [r"\besam[ei]\b", r"\bcompito in classe\b", r"\bva all'esame\b"],
+        "fr": [r"\bexamens?\b", r"\bpartiels?\b", r"\bcontr[oô]le continu\b", r"\btomber? (à|a) l'examen\b"],
+        "de": [r"\bprüfung(en)?\b", r"\bklausur(en)?\b", r"\bkommt (in der prüfung )?dran\b", r"\bprüfungsrelevant\b"],
+        "pt": [r"\bprova(s)? (final|escrita)\b", r"\bexame(s)?\b", r"\bvai cair na prova\b"],
+        # 「会考虑」「短期中」不算：用正则排除（中文条目也按正则处理）
+        "zh": ["考试", "考点", "会考(?![虑察验])", "要考(?![虑察验])", "必考", "期末", "(?<![短长])期中", "测验", "考到", "出题"],
     },
     "emphasis": {
         "es": [r"\bimportant(e|es|ísimo|isimo)\b", r"\bfundamental(es)?\b", r"\bclave\b", r"\besencial(es)?\b",
@@ -108,16 +114,18 @@ CUES: Dict[str, Dict[str, List[str]]] = {
         "zh": ["比如", "例如", "举个例子", "举例", "打个比方", "假设", "想象"],
     },
     "assignment": {
-        "es": [r"\bdeberes\b", r"\btarea(s)?\b", r"\bentregar\b", r"\bentrega\b", r"\bpara el (pr[oó]ximo|lunes|martes|mi[eé]rcoles|jueves|viernes)\b",
-               r"\bplazo\b", r"\bfecha l[ií]mite\b", r"\bleed\b", r"\blectura\b", r"\bcampus virtual\b", r"\bmoodle\b",
-               r"\btrabajo (final|en grupo)\b", r"\bpr[aá]ctica(s)?\b", r"\bsubid(o|lo)\b", r"\bla semana que viene\b", r"\bel pr[oó]ximo d[ií]a\b"],
-        "en": [r"\bhomework\b", r"\bassignment\b", r"\bdue\b", r"\bdeadline\b", r"\bsubmit\b", r"\bread chapter\b",
-               r"\bnext week\b", r"\bnext class\b", r"\bupload\b", r"\bproject\b"],
+        "es": [r"\bdeberes\b", r"\btarea(s)? (para|de (hoy|esta semana))\b", r"\bentregar\b", r"\bla entrega\b",
+               r"\bpara el (pr[oó]ximo d[ií]a|lunes|martes|mi[eé]rcoles|jueves|viernes)\b",
+               r"\bplazo de entrega\b", r"\bel plazo (es|termina|acaba)\b", r"\bfecha l[ií]mite\b", r"\bleed\b", r"\blectura obligatoria\b", r"\bcampus virtual\b", r"\bmoodle\b",
+               r"\btrabajo (final|en grupo)\b", r"\b(entregar|subir|hacer) la pr[aá]ctica\b",
+               r"\bla pr[aá]ctica (\d|uno|dos|tres|cuatro|cinco)\b", r"\bel pr[oó]ximo d[ií]a\b"],
+        "en": [r"\bhomework\b", r"\bassignment\b", r"\bdue (on|by|date|next|tomorrow|monday|tuesday|wednesday|thursday|friday)\b",
+               r"\bdeadline\b", r"\bsubmit\b", r"\bread chapter\b", r"\bnext class\b"],
         "it": [r"\bcompiti\b", r"\bconsegna(re)?\b", r"\bscadenza\b", r"\bla prossima settimana\b"],
         "fr": [r"\bdevoirs?\b", r"\brendre\b", r"\b[ée]ch[ée]ance\b", r"\bla semaine prochaine\b"],
         "de": [r"\bhausaufgabe(n)?\b", r"\babgeben\b", r"\bfrist\b", r"\bnächste woche\b"],
         "pt": [r"\btarefa\b", r"\bentregar\b", r"\bprazo\b", r"\bpr[oó]xima semana\b"],
-        "zh": ["作业", "截止", "提交", "交上来", "下节课", "下周", "预习", "阅读材料", "课件", "上传"],
+        "zh": ["作业", "截止", "提交", "交上来", "下节课", "预习", "阅读材料"],
     },
 }
 
@@ -132,6 +140,8 @@ cualquier entonces podemos podéis pueden quieren queremos digamos decimos dicie
 alguien algunos algunas mientras durante entre contra hacia sobre desde hasta através además ninguno ninguna
 because something everything anything another between without through before should would could really people
 actually basically example important therefore however probably already
+acuerdo siguiente momento perfecto nuestro nuestra nuestros vuestro vuestra ustedes entonces bastante
+solamente ejemplos primera segunda tercera
 """.split())
 _WORD = re.compile(r"[a-záéíóúüñàèìòùâêîôûçäöß]{7,}", re.I)
 
@@ -149,11 +159,21 @@ def _patterns(kind: str) -> List[re.Pattern]:
         for lang, items in CUES[kind].items():
             for item in items:
                 if lang == "zh":
-                    compiled.append(re.compile(re.escape(item)))
+                    compiled.append(re.compile(item))
                 else:
                     compiled.append(re.compile(item, re.I))
         _COMPILED[kind] = compiled
     return _COMPILED[kind]
+
+
+# 明确的作业/提交/截止：规则补录作业时只认这些（普通提到"下节课""练习"的句子不补）
+STRONG_ASSIGNMENT = re.compile(
+    r"\b(deberes|entregar|plazo de entrega|fecha l[ií]mite|leed|homework|deadline|submit|read chapter|lectura obligatoria)\b"
+    r"|para el (pr[oó]ximo d[ií]a|lunes|martes|mi[eé]rcoles|jueves|viernes)|作业|截止|提交|交上来|预习", re.I)
+
+
+def strong_assignment(text: str) -> bool:
+    return bool(text) and bool(STRONG_ASSIGNMENT.search(text) or STRONG_ASSIGNMENT.search(_deaccent(text.lower())))
 
 
 def tag_text(text: str) -> List[str]:

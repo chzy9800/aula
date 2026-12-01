@@ -230,7 +230,10 @@ final class AppSettings: ObservableObject {
     init() {
         let defaults = UserDefaults.standard
         Self.migrateLegacyAsrDefault(defaults)
-        engineKind = EngineKind(rawValue: defaults.string(forKey: Self.prefix + "engine") ?? "") ?? .whisper
+        // 新装默认：macOS 26+ 用 Apple 语音（本机、首字快、不用下载 1.5GB 的 whisper 模型）
+        let defaultEngine: EngineKind
+        if #available(macOS 26.0, *) { defaultEngine = .apple } else { defaultEngine = .whisper }
+        engineKind = EngineKind(rawValue: defaults.string(forKey: Self.prefix + "engine") ?? "") ?? defaultEngine
         whisperModel = WhisperModel(rawValue: defaults.string(forKey: Self.prefix + "whisperModel") ?? "") ?? .medium
         translationEngine = TranslationEngine(rawValue: defaults.string(forKey: Self.prefix + "transEngine") ?? "") ?? .apple
         // 上一版默认开并已写进 UserDefaults，这里一次性改回关

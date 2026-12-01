@@ -19,13 +19,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional
 
 from . import cues
-from .llm import LLMClient, LLMError
+from .llm import LLMClient, LLMError, LLMRateLimited
 
 RULES = """【课堂分析规则】
 A. 依据
@@ -103,8 +105,61 @@ MERGE_SYSTEM = (
     + RULES
 )
 
+MERGE_PART_SYSTEM = (
+    "你是助教，正在把一节长课里**相邻几段**的分析合并成一份（之后还会和其他部分再合并）。用户给你几段的 JSON。"
+    "合并、去重（同一知识点只留一条，refs 合并），保持课堂推进顺序；这一步**不要删减太多**，每类最多保留 12 条，"
+    "confusions 一条都不能删。title 和 overview 给空字符串。输出严格 JSON：\n\n" + SCHEMA + "\n\n" + RULES
+)
+
 SINGLE_LIMIT = 12000
 CHUNK_BUDGET = 7000
+MERGE_BUDGET = 90000          # 一次合并请求里分段结果的上限（字）。超了就分层合并，不再截断丢后半节
+                              # （实测 80 分钟课约 7 万字，一次合并装得下；分层合并要多跑好几轮，慢得多）
+CONCURRENCY = 3
+DEADLINE_SECONDS = 30 * 60    # 整个分析最多等多久：超了就报错，不让界面"分析中"挂几十分钟
+
+# 分段结果缓存：合并失败或网关抖动后点「重试」，已经抽好的段直接复用，不重新烧额度
+_CHUNK_CACHE: Dict[str, Dict[str, Any]] = {}
+
+
+def _cache_key(model: Optional[str], text: str) -> str:
+    return hashlib.sha1(((model or "") + "\n" + CHUNK_SYSTEM + "\n" + text).encode("utf-8")).hexdigest()
+
+
+def _looks_complete(result: Dict[str, Any]) -> bool:
+    """模型输出被截断时，extract_json 可能抠出一个内层小对象（比如第一章）当整份结果。
+    真正的分析至少要有重点或考点列表。"""
+    return isinstance(result, dict) and any(isinstance(result.get(k), list) and result.get(k)
+                                            for k in ("key_points", "exam_points", "memory_points",
+                                                      "difficulties", "terms", "outline"))
+
+
+def _call(client: LLMClient, system: str, user: str, model: Optional[str], deadline: float,
+          say: Callable[[str], None], max_tokens: int, attempts: int = 3) -> Dict[str, Any]:
+    """带重试的一次模型调用：限流就等冷却结束再试，网关抖动就隔几秒再试，结果不完整也重试。"""
+    last: Optional[Exception] = None
+    for attempt in range(attempts):
+        remaining = deadline - time.monotonic()
+        if remaining < 20:
+            raise LLMError("分析超过 %d 分钟还没完成，先停下了" % (DEADLINE_SECONDS // 60))
+        try:
+            result = client.chat_json([{"role": "system", "content": system}, {"role": "user", "content": user}],
+                                      model=model, timeout=int(min(240, remaining)), max_tokens=max_tokens)
+            if _looks_complete(result):
+                return result
+            last = LLMError("模型返回的内容不完整（可能被截断）")
+        except LLMRateLimited as exc:
+            last = exc
+            cool = getattr(client, "_cool_until", 0) - time.monotonic()
+            wait = min(65.0, max(8.0, cool + 1))
+            say("模型限流，等 %d 秒再试…" % wait)
+            time.sleep(wait)
+            continue
+        except LLMError as exc:
+            last = exc
+        if attempt + 1 < attempts:
+            time.sleep(3 * (attempt + 1))
+    raise last or LLMError("模型调用失败")
 
 
 def _mmss(ms: Any) -> str:
@@ -186,14 +241,12 @@ def analyze(
     overview = signal_overview(signals, repeated)
     total = sum(len(x) for x in lines)
 
+    deadline = time.monotonic() + DEADLINE_SECONDS
     if total <= SINGLE_LIMIT:
         say("分析整节课（%d 句）…" % len(lines))
-        raw = client.chat_json(
-            [{"role": "system", "content": SINGLE_SYSTEM},
-             {"role": "user", "content": overview + "\n\n" + "\n".join(lines)}],
-            model=model, timeout=240,
-        )
+        raw = _call(client, SINGLE_SYSTEM, overview + "\n\n" + "\n".join(lines), model, deadline, say, 16000)
         chunks = 1
+        pieces: List[Dict[str, Any]] = []
     else:
         parts = _chunks(lines, CHUNK_BUDGET)
         chunks = len(parts)
@@ -201,34 +254,41 @@ def analyze(
         say("分 %d 段抽取…" % chunks)
 
         def run(part: List[str]) -> Dict[str, Any]:
-            try:
-                result = client.chat_json(
-                    [{"role": "system", "content": CHUNK_SYSTEM}, {"role": "user", "content": "\n".join(part)}],
-                    model=model, timeout=240,
-                )
-            except LLMError as exc:
-                result = {"_error": str(exc)}
+            text = "\n".join(part)
+            key = _cache_key(model, text)
+            if key in _CHUNK_CACHE:
+                result = _CHUNK_CACHE[key]
+            else:
+                try:
+                    result = _call(client, CHUNK_SYSTEM, text, model, deadline, say, 8000)
+                    if len(_CHUNK_CACHE) > 400:
+                        _CHUNK_CACHE.clear()
+                    _CHUNK_CACHE[key] = result
+                except LLMError as exc:
+                    result = {"_error": str(exc)}
             done[0] += 1
             say("分段抽取 %d/%d…" % (done[0], chunks))
             return result
 
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        with ThreadPoolExecutor(max_workers=CONCURRENCY) as pool:
             pieces = list(pool.map(run, parts))
+        failed = [p for p in pieces if "_error" in p]
         good = [p for p in pieces if "_error" not in p]
-        if not good:
-            raise LLMError("所有分段都失败了：%s" % pieces[0].get("_error", "未知错误"))
-        say("合并成整节课的分析…")
-        payload = json.dumps([_compact(p) for p in good], ensure_ascii=False)
-        if len(payload) > 40000:
-            payload = payload[:40000] + "\n[后续因长度截断]"
-        raw = client.chat_json(
-            [{"role": "system", "content": MERGE_SYSTEM},
-             {"role": "user", "content": overview + "\n\n" + payload}],
-            model=model, timeout=300,
-        )
-        # 合并时模型偶尔把 confusions 合没了：用分段结果兜底
-        if not raw.get("confusions"):
-            raw["confusions"] = [c for p in good for c in (p.get("confusions") or [])]
+        if failed:
+            # 一段都不能悄悄丢：有段失败就整体报错，已成功的段在缓存里，点重试只补失败的段
+            raise LLMError("有 %d/%d 段没分析成功（%s），点重试会接着补，已完成的段不重做"
+                           % (len(failed), chunks, failed[0]["_error"].splitlines()[0][:80]))
+        raw = _merge([_compact(p) for p in good], client, model, deadline, say, overview)
+
+    # 「没听懂」的解答：合并时漏掉的，用分段里已经答过的补回来（按句号逐条补，不是只在全空时才补）
+    have = set()
+    for item in raw.get("confusions") or []:
+        if isinstance(item, dict):
+            have.add(str(item.get("seq")))
+    extra = [c for p in pieces for c in (p.get("confusions") or [])
+             if isinstance(c, dict) and str(c.get("seq")) not in have]
+    if extra:
+        raw["confusions"] = list(raw.get("confusions") or []) + extra
 
     say("按规则复核引用和证据…")
     result = finalize(raw, utterances, marks, signals, repeated)
@@ -239,6 +299,41 @@ def analyze(
 
 def _compact(piece: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in piece.items() if v and k not in ("title", "overview")}
+
+
+def _merge(items: List[Dict[str, Any]], client: LLMClient, model: Optional[str], deadline: float,
+           say: Callable[[str], None], overview: str) -> Dict[str, Any]:
+    """合并分段结果。太长就先把相邻几段两两合并，层层往上，直到一次装得下——
+    之前是超过 4 万字直接截断，90 分钟课的后半节整体从分析里消失。"""
+    level = 0
+    while len(json.dumps(items, ensure_ascii=False)) > MERGE_BUDGET and len(items) > 1:
+        level += 1
+        batches: List[List[Dict[str, Any]]] = []
+        current: List[Dict[str, Any]] = []
+        size = 0
+        for item in items:
+            cost = len(json.dumps(item, ensure_ascii=False))
+            if current and size + cost > MERGE_BUDGET:
+                batches.append(current)
+                current, size = [], 0
+            current.append(item)
+            size += cost
+        if current:
+            batches.append(current)
+        if len(batches) == len(items):          # 每段单独都超了：没法再并，只能按段压缩
+            break
+        say("内容较多，先分 %d 组合并（第 %d 层）…" % (len(batches), level))
+        def merge_batch(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
+            if len(batch) == 1:
+                return batch[0]
+            return _compact(_call(client, MERGE_PART_SYSTEM, json.dumps(batch, ensure_ascii=False),
+                                  model, deadline, say, 16000))
+
+        with ThreadPoolExecutor(max_workers=CONCURRENCY) as pool:      # 各组互不相干，并行合并
+            items = list(pool.map(merge_batch, batches))
+    say("合并成整节课的分析…")
+    return _call(client, MERGE_SYSTEM, overview + "\n\n" + json.dumps(items, ensure_ascii=False),
+                 model, deadline, say, 16000)
 
 
 # —— 规则复核 ——
@@ -361,16 +456,22 @@ def finalize(raw: Dict[str, Any], utterances: List[Dict[str, Any]], marks: List[
             source, target = text_of.get(seq, ("", ""))
             answered[seq] = {"seq": seq, "teacher_said": target or source,
                              "explain": "这一句 AI 没给出解答，建议回听录音或课后问老师。", "answered": False}
-    result["confusions"] = [dict(answered[s], refs=[s]) for s in sorted(answered)]
+    # 只列学生自己按了「没听懂」的句子；模型额外挑的难点放在 difficulties 里
+    result["confusions"] = [dict(answered[s], refs=[s]) for s in sorted(answered) if s in confused]
 
     # 规则扫到的作业通知，模型没收进来的补上
     covered = {r for a in result["assignments"] for r in a["refs"]}
+    added = 0
     for seq, slot in sorted(signals.items()):
+        if added >= 4:
+            break
         if "assignment" in slot["tags"] and seq not in covered and not any(abs(seq - c) <= 1 for c in covered):
             source, target = text_of.get(seq, ("", ""))
-            if len(target or source) >= 8:
+            # 只补明确的作业/提交/截止句，普通提到"下周""练习"的不补，免得作业栏被刷屏
+            if len(target or source) >= 8 and (cues.strong_assignment(source) or cues.strong_assignment(target)):
                 result["assignments"].append({"text": target or source, "due": "", "refs": [seq],
                                               "from_rules": True})
+                added += 1
 
     result["repeated_terms"] = repeated
     result["teacher_cues"] = [

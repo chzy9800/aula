@@ -33,7 +33,7 @@ enum MarkKind: String, CaseIterable, Identifiable {
         }
     }
 
-    /// 上课界面 ⌘1/⌘2/⌘3，全局 ⌥⌘1/⌥⌘2/⌥⌘3
+    /// 上课界面 ⌘1/⌘2/⌘3，听课时全局 ⌃⌥1/⌃⌥2/⌃⌥3
     var shortcut: Character? {
         switch self {
         case .important: return "1"
@@ -180,8 +180,8 @@ struct NotesPanel: View {
                 tip("star.fill", MarkKind.important.color, "⌘1 把刚说的那句标成重点")
                 tip("questionmark.circle.fill", MarkKind.confused.color, "⌘2 没听懂——课后 AI 会专门讲这句")
                 tip("flag.fill", MarkKind.exam.color, "⌘3 老师说要考")
-                tip("cursorarrow", .secondary, "鼠标停在某句上再按，标的就是那句")
-                tip("keyboard", .secondary, "在别的应用里也能按 ⌥⌘1 / ⌥⌘2 / ⌥⌘3")
+                tip("cursorarrow", .secondary, "往上翻看旧句时，鼠标停在哪句就标哪句")
+                tip("keyboard", .secondary, "听课时在别的应用里按 ⌃⌥1 / ⌃⌥2 / ⌃⌥3，屏幕顶部会提示")
                 tip("pencil", Theme.teal, "下面输入框记一笔，自动钉在当前时间")
             }
         }

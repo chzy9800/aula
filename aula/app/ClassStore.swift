@@ -2,6 +2,7 @@ import Foundation
 import AVFoundation
 import Combine
 import SwiftUI
+import Translation
 
 /// 课堂状态与录音。UI 只管读这里的 `@Published`，不碰音频和网络。
 ///
@@ -60,8 +61,8 @@ final class ClassStore: ObservableObject {
         }
         var hint: String {
             switch self {
-            case .microphone: return "老师现场讲课，或你戴耳机听网课"
-            case .systemAudio: return "网课声音从电脑播出来（需屏幕录制权限）"
+            case .microphone: return "线下课：收教室里老师的声音"
+            case .systemAudio: return "网课：直接收 Zoom / Teams / 网页里的声音，戴耳机也行（需屏幕录制权限）"
             }
         }
     }
@@ -140,8 +141,9 @@ final class ClassStore: ObservableObject {
         currentSessionId != nil && !lines.isEmpty && !digestBusy && phase != .listening && phase != .starting
     }
 
-    /// 当前这节课的 id：Apple 引擎和 whisper 链路各自建课堂，界面只关心"现在是哪节"
-    var currentSessionId: String? { appleSessionId ?? sessionId }
+    /// 当前这节课的 id。两条链路（Apple / whisper）各自建课堂，这里记"最近一次真正开始或载入的是哪节"——
+    /// 之前写成 appleSessionId ?? sessionId，换到 whisper 引擎后会一直指向旧的 Apple 课堂，标记全进了别的课。
+    @Published private(set) var currentSessionId: String?
 
     // MARK: 随堂标记与笔记
 
@@ -157,6 +159,52 @@ final class ClassStore: ObservableObject {
     @Published var hoveredLine: Int?
     /// 让字幕列表滚到某句（点笔记里的时间时用）
     @Published var scrollTarget: Int?
+    /// 识别引擎的说明（第一次用在下载语音模型等），听课空态里显示
+    @Published var engineNotice: String?
+
+    /// 刚下课（停止后有内容）：上课界面底部提示「课后复习与 AI 分析」
+    @Published var justFinished = false
+
+    /// 转录库里删了某节课：如果正是当前这节，忘掉它，下次开始新建（之前会一直往已删的 id 里写，整节课静默丢失）
+    func forgetSession(_ id: String) {
+        guard currentSessionId == id || appleSessionId == id || sessionId == id else { return }
+        stopImmediately()
+        if appleSessionId == id { appleSessionId = nil }
+        if sessionId == id { sessionId = nil }
+        currentSessionId = nil
+        keepSessionOnce = false
+        if Self.lastSessionId == id { Self.lastSessionId = nil }
+        lines = []
+        marks = []
+        justFinished = false
+    }
+
+    /// 没装 Apple 翻译语言包时的提醒（上课界面顶部橙色条）
+    @Published var translationWarning: String?
+
+    /// 开课前查一下翻译语言包：没装的话 macOS 26 的直建会话不会弹下载框，整节课只会出原文
+    private func checkTranslationPacks() {
+        guard settings.translationEngine == .apple, #available(macOS 26.0, *) else { return }
+        let sources = settings.listeningLanguages.filter { !$0.isTarget }
+        Task { @MainActor [weak self] in
+            var missing: [String] = []
+            for language in sources {
+                let status = await LanguageAvailability().status(from: Locale.Language(identifier: language.translationCode),
+                                                                 to: Locale.Language(identifier: "zh-Hans"))
+                if status != .installed { missing.append(language.name) }
+            }
+            self?.translationWarning = missing.isEmpty ? nil
+                : "没装 Apple 翻译语言包（\(missing.joined(separator: "、"))→中文），会只出原文。去 系统设置 → 通用 → 语言与地区 → 翻译语言 下载，联网一次就好"
+        }
+    }
+
+    /// 退出 app 时调用：录音必须同步收尾，否则文件头没写、这段打不开
+    func shutdown() {
+        if phase == .listening || phase == .starting { flushDraft() }
+        recorder.finish(wait: true)
+        keepDisplayAwake(false)
+    }
+
     /// 点笔记跳过去时，那句闪一下底色
     @Published private(set) var highlightedLine: Int?
 
@@ -172,7 +220,12 @@ final class ClassStore: ObservableObject {
     @Published private(set) var markToast: String?
     private var toastWork: DispatchWorkItem?
     /// 从转录库「继续这节课」后，下一次开始必须接着这节，不能按"每次新建课堂"开新的
-    private var keepSessionOnce = false
+    private var keepSessionOnce: Bool {
+        get { keepSessionUntil.map { $0 > Date() } ?? false }
+        set { keepSessionUntil = newValue ? Date().addingTimeInterval(3 * 3600) : nil }
+    }
+    /// 「接着这节课」只在 3 小时内有效：隔天再开始就是新的一节，不再接进旧课
+    private var keepSessionUntil: Date?
     /// 正在说的这句大约从时间轴哪里开始（草稿第一次冒出来时记下）
     private var sentenceStartMs: Int?
     private var tempMarkId = -1
@@ -181,18 +234,62 @@ final class ClassStore: ObservableObject {
         Set(marks.filter { $0.seq == seq && $0.kind != .note }.map(\.kind))
     }
 
-    /// 标记目标：悬停的那句 > 最新一句
+    /// 键盘标记的目标：跟着最新一句时永远标最新那句；用户往上翻着看旧句时，才标鼠标停着的那句。
+    /// （字幕自动滚动时鼠标没动，悬停状态不会更新——那时用悬停会标到早就滚走的旧句。）
     private var markTargetSeq: Int? {
-        if let hoveredLine, lines.contains(where: { $0.id == hoveredLine }) { return hoveredLine }
+        if !followLatest, let hoveredLine, lines.contains(where: { $0.id == hoveredLine }) { return hoveredLine }
         return lines.last?.id
     }
 
-    /// ⌘1/⌘2/⌘3、全局 ⌥⌘1/2/3、悬停按钮都走这里。再按一次取消。
+    /// 全局 ⌃⌥1/2/3：人在别的应用里，看不到界面——只加不取消（按两下不会把刚打的标记又取消掉），
+    /// 结果用屏幕顶部的小提示告诉用户
+    func markFromAnywhere(_ kind: MarkKind) {
+        if markLatestOrPending(kind) {
+            onGlobalFeedback?(kind, "已标「\(kind.label)」 正在说的这句")
+            return
+        }
+        guard currentSessionId != nil, let seq = lines.last?.id else {
+            onGlobalFeedback?(kind, "还没有句子可以标")
+            return
+        }
+        if marks.contains(where: { $0.seq == seq && $0.kind == kind }) {
+            onGlobalFeedback?(kind, "这句已经标过「\(kind.label)」")
+            return
+        }
+        toggleMark(kind, seq: seq)
+        let line = lines.last.map { $0.target.isEmpty ? $0.source : $0.target } ?? ""
+        onGlobalFeedback?(kind, "已标「\(kind.label)」 \(String(line.prefix(28)))")
+    }
+
+    /// 老师正在说的那句还在草稿里（要等下一句冒头才定稿）：这时按标记，标的是这句，定稿后补上
+    private var pendingMarks: [MarkKind] = []
+
+    /// 跟随最新时按标记：有正在说的半句就挂到它身上，否则标最新一句
+    private func markLatestOrPending(_ kind: MarkKind) -> Bool {
+        guard phase == .listening, let draft, draft.source.contains(where: { $0.isLetter }) else { return false }
+        if !pendingMarks.contains(kind) { pendingMarks.append(kind) }
+        flashToast("已标「\(kind.label)」· 这句说完就记上")
+        return true
+    }
+
+    private func applyPendingMarks(to seq: Int) {
+        let kinds = pendingMarks
+        pendingMarks = []
+        for kind in kinds where !marks.contains(where: { $0.seq == seq && $0.kind == kind }) {
+            toggleMark(kind, seq: seq)
+        }
+    }
+
+    /// 全局标记的反馈（main.swift 接一个屏幕顶部的小提示窗）
+    var onGlobalFeedback: ((MarkKind, String) -> Void)?
+
+    /// ⌘1/⌘2/⌘3、悬停按钮、右键菜单都走这里。再按一次取消。
     func toggleMark(_ kind: MarkKind, seq explicit: Int? = nil) {
         guard let sid = currentSessionId else {
             flashToast("还没有课堂：先开始听课")
             return
         }
+        if explicit == nil, followLatest, markLatestOrPending(kind) { return }
         guard let seq = explicit ?? markTargetSeq else {
             flashToast("还没有句子可以标")
             return
@@ -290,6 +387,88 @@ final class ClassStore: ObservableObject {
         recorder.begin(sessionId: sid, baseURL: baseURL, save: settings.saveRecording)
         vad.baseMs = Double(recorder.offsetMs)
         sentenceStartMs = nil
+    }
+
+    /// 听课中途出错：先把采集、识别、录音全关掉——之前只把状态置成「失败」，麦克风 tap 还挂着，
+    /// 再按开始会给同一个输入节点装第二个 tap 直接崩溃。正在说的半句保存下来；下次开始接着这节课。
+    private func failListening(_ message: String) {
+        if phase == .listening || phase == .starting { flushDraft() }
+        teardownCapture()
+        if currentSessionId != nil { keepSessionOnce = true }
+        setPhase(.failed, message)
+    }
+
+    /// 停止/出错时还在草稿里的最后一句：Apple 引擎要等下一次停顿才定稿，直接停就丢了
+    private func flushDraft() {
+        guard settings.engineKind == .apple, let tail = draft?.source,
+              tail.contains(where: { $0.isLetter || $0.isNumber }) else { return }
+        let placeholder = draftPlaceholder(for: tail)
+        commitAppleLine(tail, placeholder: placeholder)
+        sentenceStreamer.reset()
+        draft = nil
+    }
+
+    /// 立刻停（不等服务端排空）：听课中途点「继续这节课」时用
+    private func stopImmediately() {
+        guard phase == .listening || phase == .starting else { return }
+        flushDraft()
+        teardownCapture()
+        realtime.disconnect()
+        draft = nil
+        phase = .idle
+        statusText = "已停止"
+    }
+
+    /// 听课时不让显示器睡：用电池时 2 分钟不碰电脑屏幕就黑了，字幕看不到
+    private var awakeActivity: NSObjectProtocol?
+
+    private func keepDisplayAwake(_ on: Bool) {
+        if on, awakeActivity == nil {
+            awakeActivity = ProcessInfo.processInfo.beginActivity(
+                options: [.idleDisplaySleepDisabled, .userInitiated], reason: "正在听课")
+        } else if !on, let activity = awakeActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            awakeActivity = nil
+        }
+    }
+
+    /// 戴上/摘下 AirPods、插拔耳机、换输入设备：AVAudioEngine 会自己停下，tap 再也收不到声音。
+    /// 不处理的话界面一直显示「正在听课」，后面全是空白。这里按新设备的格式重装 tap、重启引擎。
+    private var configObserver: NSObjectProtocol?
+
+    private func watchInputDevice() {
+        guard configObserver == nil else { return }
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
+            self?.restartMicrophone()
+        }
+    }
+
+    private func restartMicrophone() {
+        guard (phase == .listening || phase == .starting), sourceKind == .microphone, micTapInstalled else { return }
+        AppLog.write("mic: 输入设备变了，重新接麦克风")
+        engine.stop()
+        engine.inputNode.removeTap(onBus: 0)
+        micTapInstalled = false
+        let input = engine.inputNode
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0 else {
+            failListening("麦克风断开了：没有可用的输入设备。插回麦克风后按 ⌥⌘R 接着听（还是这节课）")
+            return
+        }
+        let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
+        converter = AVAudioConverter(from: format, to: target)
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+            self?.handleTap(buffer, target: target)
+        }
+        micTapInstalled = true
+        do {
+            engine.prepare()
+            try engine.start()
+            flashToast("换了麦克风，已接上")
+        } catch {
+            failListening("换麦克风后没能重新启动：\(error.localizedDescription)。按 ⌥⌘R 接着听（还是这节课）")
+        }
     }
 
     /// 入库用的时间与编号
@@ -399,7 +578,18 @@ final class ClassStore: ObservableObject {
         AppLog.write("start: 引擎=\(settings.engineKind.rawValue) 音源=\(sourceKind.rawValue) "
                      + "服务=\(sidecar.statusText) 可开始=\(canStart)")
         if settings.engineKind == .apple {
-            beginAppleMode()
+            // Apple 引擎之前从不检查麦克风权限：拒绝过的话一直显示「正在聆听」，没字幕也没提示
+            guard sourceKind == .microphone else { beginAppleMode(); return }
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    guard granted else {
+                        self.setPhase(.failed, "麦克风未授权：系统设置 → 隐私与安全性 → 麦克风，勾上 aula 后重启 app")
+                        return
+                    }
+                    self.beginAppleMode()
+                }
+            }
             return
         }
         // 每次开始都按当前设置重建：用户可能刚改过段落静音阈值
@@ -431,9 +621,11 @@ final class ClassStore: ObservableObject {
         keepSessionOnce = false
         if keep, let last = Self.lastSessionId,
            let detail = Sidecar.getAny(baseURL + "/api/sessions/\(last)") as? [String: Any],
-           let sid = detail["id"] as? String {
+           // 接口返回 {"session": {...}, "utterances": [...]}：之前读 detail["id"] 永远是空，「接着上次」从没生效过
+           let sid = ((detail["session"] as? [String: Any]) ?? detail)["id"] as? String {
             sessionId = sid
-            let stored = (detail["title"] as? String) ?? ""
+            currentSessionId = sid
+            let stored = (((detail["session"] as? [String: Any]) ?? detail)["title"] as? String) ?? ""
             sessionTitle = stored.isEmpty ? "继续上次课堂" : stored
             // 把已有句子填回来，界面不是空的
             loadMarks(detail["marks"] as? [[String: Any]])
@@ -445,7 +637,9 @@ final class ClassStore: ObservableObject {
                                 target: (item["target"] as? String) ?? "",
                                 refined: false,
                                 latencyMs: (item["latency_ms"] as? Int) ?? 0,
-                                at: Date())
+                                at: Date(),
+                                startMs: (item["start_ms"] as? Int) ?? 0,
+                                endMs: (item["end_ms"] as? Int) ?? 0)
                 }
             }
             realtime.connect(baseURL: baseURL, sessionId: sid)
@@ -459,6 +653,7 @@ final class ClassStore: ObservableObject {
             return
         }
         sessionId = sid
+        currentSessionId = sid
         Self.lastSessionId = sid
         sessionTitle = title
         lines = []
@@ -469,7 +664,10 @@ final class ClassStore: ObservableObject {
 
     /// 从转录库载入某节课继续看/继续说
     func resume(sessionID: String, title: String) {
+        // 正在听课时点「继续这节课」：先停干净。之前直接改状态，采集还在跑、句子写进别的课，再按开始就崩溃
+        stopImmediately()
         sessionId = sessionID
+        currentSessionId = sessionID
         // Apple 引擎也接着这节课：之前只设了 sessionId，Apple 链路照样新建课堂，「继续」名不副实
         appleSessionId = sessionID
         keepSessionOnce = true
@@ -517,7 +715,7 @@ final class ClassStore: ObservableObject {
         let input = engine.inputNode
         let inputFormat = input.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0 else {
-            setPhase(.failed, "拿不到麦克风格式：系统里可能没有可用的输入设备。插一个麦克风，或在设置 → 声音 里检查输入源")
+            failListening("拿不到麦克风格式：系统里可能没有可用的输入设备。插一个麦克风，或在设置 → 声音 里检查输入源")
             return
         }
         let target = AVAudioFormat(commonFormat: .pcmFormatInt16,
@@ -528,13 +726,14 @@ final class ClassStore: ObservableObject {
             self?.handleTap(buffer, target: target)
         }
         micTapInstalled = true
+        watchInputDevice()
         do {
             engine.prepare()
             try engine.start()
         } catch {
             input.removeTap(onBus: 0)
             micTapInstalled = false
-            setPhase(.failed, "启动音频引擎失败：\(error.localizedDescription)。先试「系统声音」这一档，或检查麦克风是否被别的应用独占")
+            failListening("启动音频引擎失败：\(error.localizedDescription)。先试「系统声音」这一档，或检查麦克风是否被别的应用独占")
             return
         }
         startedAt = Date()
@@ -560,7 +759,9 @@ final class ClassStore: ObservableObject {
     /// Apple 语音引擎：识别在本地流式完成，文本送服务端翻译并入库。
     /// 好处是首字快（框架自带分段，不用等静音），代价是需要语音识别授权与语言包。
     private func beginAppleMode() {
-        DispatchQueue.main.async { self.setPhase(.starting, "正在启动 Apple 语音识别…") }
+        // 直接 setPhase（它自己会切主线程）。之前再包一层 async，「启动中」比「正在听课」晚到，状态一直卡在启动中
+        setPhase(.starting, "正在启动 Apple 语音识别…")
+        checkTranslationPacks()
         // 之前每次开始都把 appleSeq 清零，但课堂和屏幕上的句子都还是上一轮的——
         // 新句子和旧句子 id 撞号，译文按 id 写回时写到了旧句子上，新句子永远停在「…▌」，
         // 重复 id 还让列表渲染和自动滚动乱跳。现在：每次开始新课堂就真的开新课堂；
@@ -591,6 +792,7 @@ final class ClassStore: ObservableObject {
                 UserDefaults.standard.set(language.id, forKey: "aula.lastSpokenLanguage")
             }
             appleSpeechV2.onUnlocked = { [weak self] in self?.languageLocked = false }
+            appleSpeechV2.onStatus = { [weak self] text in self?.engineNotice = text }
             if let failure = appleSpeechV2.start(languages: languages) {
                 setPhase(.failed, failure)
                 return
@@ -618,7 +820,7 @@ final class ClassStore: ObservableObject {
         }
         appleSpeech.onError = { [weak self] message in
             guard let self, self.phase == .listening || self.phase == .starting else { return }
-            self.setPhase(.failed, message)
+            self.failListening(message)
         }
 
         ensureAppleSession()
@@ -650,7 +852,7 @@ final class ClassStore: ObservableObject {
         }
         let failure: (String) -> Void = { [weak self] message in
             guard let self, self.phase == .listening || self.phase == .starting else { return }
-            self.setPhase(.failed, message)
+            self.failListening(message + "。按 ⌥⌘R 接着听（还是这节课）")
         }
         appleSpeech.onPartial = partial
         appleSpeech.onFinal = final
@@ -661,17 +863,28 @@ final class ClassStore: ObservableObject {
                 guard let self else { return }
                 let result = self.sentenceStreamer.update(volatile: text)
                 // 定稿时下一句已经冒出几个词：这句其实在那几个词之前就说完了
-                let tailWords = SentenceStreamer.words(result.tail).count
+                // 一次定稿好几句时，每句按"后面还有多少词"往回折，不再全挤在同一时刻
+                var after = SentenceStreamer.words(result.tail).count
+                    + result.sentences.reduce(0) { $0 + SentenceStreamer.words($1).count }
                 for sentence in result.sentences {
-                    self.commitAppleLine(sentence, placeholder: self.draftPlaceholder(for: sentence), tailWords: tailWords)
+                    after -= SentenceStreamer.words(sentence).count
+                    self.commitAppleLine(sentence, placeholder: self.draftPlaceholder(for: sentence), tailWords: after)
                 }
                 self.showDraft(result.tail)
             }
             appleSpeechV2.onFinal = { [weak self] text in
                 guard let self else { return }
-                for sentence in self.sentenceStreamer.finish(final: text) { self.commitAppleLine(sentence, placeholder: self.draftPlaceholder(for: sentence)) }
+                let sentences = self.sentenceStreamer.finish(final: text)
+                var after = sentences.reduce(0) { $0 + SentenceStreamer.words($1).count }
+                for sentence in sentences {
+                    after -= SentenceStreamer.words(sentence).count
+                    self.commitAppleLine(sentence, placeholder: self.draftPlaceholder(for: sentence), tailWords: after)
+                }
                 self.resetDraftChunks()
                 self.draft = nil
+                // final 意味着停顿了：下一句的开始时间等它冒头再记，不能沿用这句的结束时间
+                // （否则课间休息后第一句会早 10 分钟）
+                self.sentenceStartMs = nil
             }
             appleSpeechV2.onError = failure
         }
@@ -901,6 +1114,7 @@ final class ClassStore: ObservableObject {
         lines.append(Line(id: seq, source: text, target: placeholder,
                           refined: false, latencyMs: 0, at: Date(), streaming: true,
                           startMs: startMs, endMs: endMs))
+        if !pendingMarks.isEmpty { applyPendingMarks(to: seq) }
 
         // 本地翻译：无网络、无额度，延迟最低（AirTranslate 的做法）
         if settings.translationEngine == .apple, #available(macOS 15.0, *) {
@@ -1000,7 +1214,7 @@ final class ClassStore: ObservableObject {
     /// Apple 模式也需要一节课来落库：纯 HTTP 建，不走 WebSocket
     private func ensureAppleSession() {
         defer { appleSeq = lines.map(\.id).max().map { max($0, 0) } ?? 0 }
-        guard appleSessionId == nil else { return }
+        guard appleSessionId == nil else { currentSessionId = appleSessionId; return }
         let title = Self.defaultTitle()
         guard let session = Sidecar.post(baseURL + "/api/sessions", payload: ["title": title]),
               let sid = session["id"] as? String else {
@@ -1008,6 +1222,7 @@ final class ClassStore: ObservableObject {
             return
         }
         appleSessionId = sid
+        currentSessionId = sid
         Self.lastSessionId = sid
         sessionTitle = title
         lines = []
@@ -1016,7 +1231,7 @@ final class ClassStore: ObservableObject {
 
     /// 系统声音：ScreenCaptureKit 进程内抓混音。首次会弹屏幕录制授权。
     private func beginSystemAudio() {
-        DispatchQueue.main.async { self.setPhase(.starting, "正在申请屏幕录制权限…") }
+        setPhase(.starting, "正在申请屏幕录制权限…")
         // 必须 @MainActor：startTimer 用 Timer.scheduledTimer，挂在没有 RunLoop 的
         // 后台线程上永远不会触发——上一版就是这里导致"计时不动"。
         Task { @MainActor [weak self] in
@@ -1027,7 +1242,7 @@ final class ClassStore: ObservableObject {
                 self.startTimer()
                 self.setPhase(.listening, "正在听课（系统声音）· \(self.sessionTitle)")
             } catch {
-                self.setPhase(.failed, error.localizedDescription)
+                self.failListening(error.localizedDescription)
             }
         }
     }
@@ -1063,6 +1278,7 @@ final class ClassStore: ObservableObject {
     func stop() {
         guard phase == .listening || phase == .starting else { return }
         setPhase(.stopping, "正在收尾…")
+        flushDraft()
         teardownCapture()
         // flush 让服务端把队列排空，落库不缺最后几句
         realtime.flush()
@@ -1071,11 +1287,13 @@ final class ClassStore: ObservableObject {
             self.realtime.disconnect()
             self.draft = nil
             self.setPhase(.idle, self.lines.isEmpty ? "没有听到内容" : "已结束 · 共 \(self.lines.count) 句")
+            self.justFinished = !self.lines.isEmpty
         }
     }
 
     private func teardownCapture() {
         recorder.finish()
+        keepDisplayAwake(false)
         sentenceStartMs = nil
         resetDraftChunks()
         stopApple()
@@ -1121,8 +1339,9 @@ final class ClassStore: ObservableObject {
         systemAudio.onFailure = { [weak self] message in
             guard let self, self.phase == .listening || self.phase == .starting else { return }
             AppLog.write("sysaudio: 捕获中断 \(message)")
-            self.setPhase(.failed, message)
-            self.teardownCapture()
+            DispatchQueue.main.async {
+                self.failListening(message + "。按 ⌥⌘R 接着听（还是这节课）")
+            }
         }
     }
 
@@ -1423,6 +1642,7 @@ final class ClassStore: ObservableObject {
             self.statusText = text
             // 失败原因单独存一份：状态文案可能被后续事件覆盖，界面上的引导语要留着
             if new == .failed { self.lastError = text }
+            if new == .listening { self.keepDisplayAwake(true); self.justFinished = false }
             if new != .listening {
                 self.timer?.invalidate()
                 self.timer = nil
