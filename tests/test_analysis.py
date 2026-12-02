@@ -72,11 +72,45 @@ def test_render_line_shows_labels_and_notes():
 
 # —— 长课：分段、分层合并、重试 ——
 
+import contextlib
+import inspect
 import json as _json
-
-import pytest
+import re as _re
+import unittest
 
 from aula.llm import LLMError
+
+# 这个文件原来按 pytest 写的，但 CI 和本机都用 python -m unittest 跑（没装 pytest），
+# 结果一 import pytest 就报错、整份测试从没跑过，CI 每次都红、发失败邮件。
+# 换成下面两个小工具 + 文件末尾的 TestCase，unittest 就能把这些 test_ 函数都跑起来。
+
+
+@contextlib.contextmanager
+def _raises(exc_type, match=None):
+    """代替 pytest.raises：必须抛出 exc_type，给了 match 就再查报错文字"""
+    try:
+        yield
+    except exc_type as exc:
+        if match is not None and not _re.search(match, str(exc)):
+            raise AssertionError("报错文字不含 %r：%s" % (match, exc)) from exc
+    else:
+        raise AssertionError("应该抛出 %s，但没有" % exc_type.__name__)
+
+
+class _MonkeyPatch:
+    """代替 pytest 的 monkeypatch：只用到 setattr，测完还原"""
+
+    def __init__(self):
+        self._undo = []
+
+    def setattr(self, target, name, value):
+        self._undo.append((target, name, getattr(target, name)))
+        setattr(target, name, value)
+
+    def undo(self):
+        while self._undo:
+            target, name, value = self._undo.pop()
+            setattr(target, name, value)
 
 
 class _ScriptedLLM:
@@ -173,7 +207,7 @@ def test_retry_reuses_cached_chunks(monkeypatch):
             return super().chat_json(messages, **kwargs)
 
     llm = Flaky()
-    with pytest.raises(LLMError):
+    with _raises(LLMError):
         analysis.analyze(_long_utts(), [], llm)
     before = llm.calls["chunk"]
     Flaky.broken = False
@@ -190,7 +224,7 @@ def test_failed_chunk_is_reported_not_dropped(monkeypatch):
                 raise LLMError("模型网关连接中断：RemoteDisconnected")
             return super().chat_json(messages, **kwargs)
 
-    with pytest.raises(LLMError, match="段没分析成功"):
+    with _raises(LLMError, match="段没分析成功"):
         analysis.analyze(_long_utts(), [], Flaky())
 
 
@@ -209,3 +243,27 @@ def test_fold_outline_limits_chapters():
     folded = analysis._fold_outline(chapters, 12)
     assert len(folded) == 12
     assert folded[0]["start_seq"] == 1 and folded[-1]["end_seq"] == 399
+
+
+
+class AnalysisTests(unittest.TestCase):
+    """把上面的 test_ 函数挂成 unittest 用例（要 monkeypatch 的就给一个，测完还原）"""
+
+
+def _attach(fn):
+    def case(self):
+        if inspect.signature(fn).parameters:
+            mp = _MonkeyPatch()
+            try:
+                fn(mp)
+            finally:
+                mp.undo()
+        else:
+            fn()
+    case.__doc__ = fn.__doc__
+    return case
+
+
+for _name, _fn in list(globals().items()):
+    if _name.startswith("test_") and inspect.isfunction(_fn):
+        setattr(AnalysisTests, _name, _attach(_fn))
